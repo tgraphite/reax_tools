@@ -12,6 +12,7 @@
 #include <mutex>
 #include <queue>
 #include <sstream>
+#include <string_view>
 
 #include "argparser.h"
 #include "cell_list.h"
@@ -22,6 +23,7 @@
 #include "vec_algorithms.h"
 
 std::mutex species_counter_mutex;
+std::mutex type_registry_mutex;
 
 namespace {
 
@@ -40,25 +42,15 @@ struct PropertyColumn {
     int offset = 0;
 };
 
-bool is_integer_token(const std::string& s) {
-    if (s.empty()) return false;
-    for (char ch : s) {
-        if (!std::isdigit(static_cast<unsigned char>(ch))) return false;
-    }
-    return true;
-}
-
-bool is_number_token(const std::string& s) {
-    if (s.empty()) return false;
-    char* end = nullptr;
-    std::strtod(s.c_str(), &end);
-    return end != s.c_str() && *end == '\0';
+bool is_number_sv(std::string_view sv) {
+    double dummy = 0.0;
+    return fast_parse_double(sv, dummy);
 }
 
 // Parse an extended-XYZ comment line into key=value pairs.  Quoted values may
 // contain spaces; bracket values may contain commas/spaces.  Unknown keys are
 // ignored by the caller.
-void parse_key_values(const std::string& line, std::map<std::string, std::string>& out) {
+void parse_key_values(std::string_view line, std::map<std::string, std::string>& out) {
     std::size_t i = 0;
     while (i < line.size()) {
         while (i < line.size() && std::isspace(static_cast<unsigned char>(line[i]))) ++i;
@@ -66,7 +58,7 @@ void parse_key_values(const std::string& line, std::map<std::string, std::string
 
         const std::size_t key_start = i;
         while (i < line.size() && line[i] != '=' && !std::isspace(static_cast<unsigned char>(line[i]))) ++i;
-        std::string key = line.substr(key_start, i - key_start);
+        std::string key(line.substr(key_start, i - key_start));
         while (i < line.size() && std::isspace(static_cast<unsigned char>(line[i]))) ++i;
         if (i >= line.size() || line[i] != '=') {
             while (i < line.size() && !std::isspace(static_cast<unsigned char>(line[i]))) ++i;
@@ -115,7 +107,7 @@ void parse_key_values(const std::string& line, std::map<std::string, std::string
                 ++i;
             }
         }
-        if (!key.empty()) out[key] = value;
+        if (!key.empty()) out[key] = std::move(value);
     }
 }
 
@@ -129,12 +121,9 @@ std::vector<std::string> list_tokens(std::string value) {
 bool parse_double_list(const std::string& value, std::vector<double>& out) {
     out.clear();
     for (const auto& token : list_tokens(value)) {
-        try {
-            out.push_back(std::stod(token));
-        }
-        catch (...) {
-            return false;
-        }
+        double v = 0.0;
+        if (!fast_parse_double(token, v)) return false;
+        out.push_back(v);
     }
     return !out.empty();
 }
@@ -160,12 +149,9 @@ std::vector<PropertyColumn> parse_properties(const std::string& value) {
         PropertyColumn column;
         column.name = parts[i];
         column.type = parts[i + 1].empty() ? 'R' : parts[i + 1][0];
-        try {
-            column.count = std::max(1, std::stoi(parts[i + 2]));
-        }
-        catch (...) {
-            column.count = 1;
-        }
+        int c = 1;
+        if (fast_parse_int(parts[i + 2], c)) column.count = std::max(1, c);
+        else column.count = 1;
         column.offset = offset;
         offset += column.count;
         columns.push_back(column);
@@ -191,11 +177,32 @@ int find_column_count(const std::vector<PropertyColumn>& columns, std::initializ
     return 0;
 }
 
-bool looks_like_atom_line(const std::string& line) {
-    if (line.empty() || line[0] == '#' || line.find('=') != std::string::npos) return false;
-    const auto tokens = split_by_space(line);
-    if (tokens.size() < 4) return false;
-    return is_number_token(tokens[1]) && is_number_token(tokens[2]) && is_number_token(tokens[3]);
+bool looks_like_atom_line_sv(std::string_view line) {
+    if (line.empty() || line[0] == '#' || line.find('=') != std::string_view::npos) return false;
+    std::string_view tok[8];
+    const int n = split_ws_sv(line.data(), line.data() + line.size(), tok, 8);
+    if (n < 4) return false;
+    return is_number_sv(tok[1]) && is_number_sv(tok[2]) && is_number_sv(tok[3]);
+}
+
+std::string normalize_single_symbol(const std::string& element) {
+    if (element.empty() || element == "X" || element == "x") return "*";
+    std::string out = element;
+    out[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(out[0])));
+    for (std::size_t i = 1; i < out.size(); ++i) {
+        out[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(out[i])));
+    }
+    return out;
+}
+
+inline void append_int_str(std::string& out, int v) {
+    char buf[16];
+    char* p = buf;
+    while (v > 0) {
+        *p++ = static_cast<char>('0' + (v % 10));
+        v /= 10;
+    }
+    while (p > buf) out.push_back(*--p);
 }
 
 }  // namespace
@@ -203,44 +210,72 @@ bool looks_like_atom_line(const std::string& line) {
 System::System() { set_types(); }
 
 System::~System() {
-    // No need to free atoms ptr and bonds ptr, they will be deleted in Molecule destrcutor
-
-    for (const auto& instance : molecules) {
-        if (instance != nullptr) delete instance;
-    }
+    // atom_storage, bond_storage, mol_storage own all objects and free cleanly in bulk.
     molecules.clear();
+    bonds.clear();
+    atoms.clear();
 }
 
-void System::load_xyz(std::ifstream& file) {
-    std::string line;
+void System::reset_for_reuse() {
+    to_destroy = false;
+    has_boundaries = false;
+    is_first_frame = false;
+    is_last_frame = false;
+    total_atoms = 0;
+    frame_id = 0;
+    neigh_radius = 0.0f;
+    hash = 0;
+    cell = Cell{};
+    atom_storage.clear();
+    bond_storage.clear();
+    mol_storage.clear();
+    atoms.clear();
+    molecules.clear();
+    rings.clear();
+    bonds.clear();
+    ring_counts.clear();
+    bond_radius_sq.clear();
+    bond_type_counts.clear();
+    prev_sys = nullptr;
+    has_prev_atom_count = false;
+    prev_atom_count = 0;
+    set_types();
+}
+
+void System::load_xyz(FastLineReader& reader) {
+    const char* lb = nullptr;
+    const char* le = nullptr;
     total_atoms = 0;
 
-    // Find the atom-count line.  A frame is read per call, so the stream is
+    std::string_view tok[32];
+
+    // Find the atom-count line.  A frame is read per call, so the reader is
     // left exactly after this frame's atoms.
-    while (std::getline(file, line)) {
-        const auto tokens = split_by_space(line);
-        if (tokens.empty() || tokens[0] == "#") continue;
-        if (tokens.size() == 1 && is_integer_token(tokens[0])) {
-            total_atoms = std::stoi(tokens[0]);
+    while (reader.next_line(lb, le)) {
+        const int ntok = split_ws_sv(lb, le, tok, 4);
+        if (ntok == 0 || tok[0][0] == '#') continue;
+        if (ntok == 1 && is_uint_sv(tok[0])) {
+            fast_parse_int(tok[0], total_atoms);
             break;
         }
     }
     if (total_atoms <= 0) return;
 
+    atom_storage.reserve(total_atoms);
     atoms.reserve(total_atoms);
-    bonds.reserve(total_atoms * 3);
-    molecules.reserve(total_atoms / 2);
+    bonds.reserve(static_cast<std::size_t>(total_atoms) * 3);
+    molecules.reserve(static_cast<std::size_t>(total_atoms) / 2 + 1);
 
-    std::string comment;
-    if (!std::getline(file, comment)) return;
+    if (!reader.next_line(lb, le)) return;
+    std::string comment(lb, static_cast<std::size_t>(le - lb));
 
     // A few legacy XYZ files omit the comment line.  Detect that case and
     // treat the line as the first atom rather than silently dropping it.
     bool pending_atom_line = false;
     std::string first_atom_line;
-    if (looks_like_atom_line(comment)) {
+    if (looks_like_atom_line_sv(comment)) {
         pending_atom_line = true;
-        first_atom_line = comment;
+        first_atom_line = std::move(comment);
         comment.clear();
     }
 
@@ -269,8 +304,6 @@ void System::load_xyz(std::ifstream& file) {
                 lattice_present = true;
             }
             else if (values.size() == 9) {
-                // OVITO/ASE write the 9-value form column-major.  The optional
-                // 2D form is row-major, so transpose it to the same storage.
                 const bool two_dimensional =
                     std::count(lattice_it->second.begin(), lattice_it->second.end(), '[') >= 2;
                 if (two_dimensional) {
@@ -308,6 +341,7 @@ void System::load_xyz(std::ifstream& file) {
         frame_cell.origin = origin;
         frame_cell.periodic = {false, false, false};
         frame_cell.valid = false;
+        frame_cell.orthogonal = false;
     }
 
     cell = frame_cell;
@@ -336,66 +370,114 @@ void System::load_xyz(std::ifstream& file) {
     for (const auto& column : columns) {
         required_columns = std::max(required_columns, column.offset + column.count);
     }
+    const int max_needed_tok = std::min(32, std::max(required_columns, std::max({species_column, pos_column + 2, id_column}) + 1));
 
-    auto add_type = [&](const std::string& name) -> int {
+    // Fast small flat cache for string -> type_id lookup
+    struct TypeCacheEntry {
+        std::string name;
+        int type_id;
+        int max_val;
+    };
+    std::vector<TypeCacheEntry> type_cache;
+    type_cache.reserve(16);
+    for (const auto& [tid, tname] : type_itos) {
+        auto vit = ELEMENT_MAX_VALENCIES.find(tname);
+        int mv = (vit == ELEMENT_MAX_VALENCIES.end()) ? 4 : vit->second;
+        type_cache.push_back({tname, tid, mv});
+        if (static_cast<int>(type_names.size()) <= tid) {
+            type_names.resize(tid + 1);
+            type_max_valence.resize(tid + 1, 4);
+        }
+        type_names[tid] = tname;
+        type_max_valence[tid] = mv;
+    }
+
+    auto resolve_type_sv = [&](std::string_view sv, int& out_tid, int& out_mv) -> const std::string& {
+        for (const auto& e : type_cache) {
+            if (e.name == sv) {
+                out_tid = e.type_id;
+                out_mv = e.max_val;
+                return e.name;
+            }
+        }
+        std::string name(sv);
+        int tid = 0;
         auto found = type_stoi.find(name);
-        if (found != type_stoi.end()) return found->second;
-        const int type_id = System::register_type(name);
-        type_itos[type_id] = name;
-        type_stoi[name] = type_id;
-        total_types = std::max(total_types, type_id);
-        return type_id;
+        if (found != type_stoi.end()) {
+            tid = found->second;
+        } else {
+            tid = System::register_type(name);
+            type_itos[tid] = name;
+            type_stoi[name] = tid;
+            total_types = std::max(total_types, tid);
+        }
+        auto vit = ELEMENT_MAX_VALENCIES.find(name);
+        int mv = (vit == ELEMENT_MAX_VALENCIES.end()) ? 4 : vit->second;
+        if (static_cast<int>(type_names.size()) <= tid) {
+            type_names.resize(tid + 1);
+            type_max_valence.resize(tid + 1, 4);
+        }
+        type_names[tid] = name;
+        type_max_valence[tid] = mv;
+        type_cache.push_back({std::move(name), tid, mv});
+        out_tid = tid;
+        out_mv = mv;
+        return type_cache.back().name;
     };
 
+    const bool do_wrap = cell.valid;
     int atom_count = 0;
     while (atom_count < total_atoms) {
         if (pending_atom_line) {
-            line = first_atom_line;
+            lb = first_atom_line.data();
+            le = lb + first_atom_line.size();
             pending_atom_line = false;
-        }
-        else if (!std::getline(file, line)) {
+        } else if (!reader.next_line(lb, le)) {
             break;
         }
 
-        const auto tokens = split_by_space(line);
-        if (tokens.empty() || tokens[0] == "#") continue;
-        if (static_cast<int>(tokens.size()) < required_columns) {
-            fmt::print(stderr, "Error: XYZ atom line has {} columns, expected at least {}\n", tokens.size(),
+        const int ntok = split_ws_sv(lb, le, tok, max_needed_tok);
+        if (ntok == 0 || tok[0][0] == '#') continue;
+        if (ntok < required_columns && required_columns <= 32) {
+            fmt::print(stderr, "Error: XYZ atom line has {} columns, expected at least {}\n", ntok,
                 required_columns);
             return;
         }
 
-        const std::string raw_type = tokens[species_column];
+        const std::string_view raw_type = tok[species_column];
         int type_id = 0;
-        std::string type_name;
-        if (is_integer_token(raw_type)) {
-            type_id = std::stoi(raw_type);
-            auto found = type_itos.find(type_id);
-            if (found == type_itos.end()) {
+        int max_val = 4;
+        const std::string* type_name_ptr = nullptr;
+        if (is_uint_sv(raw_type)) {
+            fast_parse_int(raw_type, type_id);
+            if (type_id <= 0 || type_id >= static_cast<int>(type_names.size()) || type_names[type_id].empty()) {
                 fmt::print(stderr,
                     "Error: numeric XYZ type {} has no element mapping; provide --types/-t\n", type_id);
                 return;
             }
-            type_name = found->second;
-        }
-        else {
-            type_name = raw_type;
-            type_id = add_type(type_name);
+            type_name_ptr = &type_names[type_id];
+            max_val = type_max_valence[type_id];
+        } else {
+            type_name_ptr = &resolve_type_sv(raw_type, type_id, max_val);
         }
 
-        const int atom_id = (id_column >= 0) ? std::stoi(tokens[id_column]) : atom_count + 1;
-        const double x = std::stod(tokens[pos_column]);
-        const double y = std::stod(tokens[pos_column + 1]);
-        const double z = std::stod(tokens[pos_column + 2]);
+        int atom_id = atom_count + 1;
+        if (id_column >= 0) fast_parse_int(tok[id_column], atom_id);
+
+        double x = 0.0, y = 0.0, z = 0.0;
+        fast_parse_double(tok[pos_column], x);
+        fast_parse_double(tok[pos_column + 1], y);
+        fast_parse_double(tok[pos_column + 2], z);
 
         std::array<double, 3> relative{{x - origin[0], y - origin[1], z - origin[2]}};
-        if (cell.valid) relative = cell.wrap_relative(relative);
+        if (do_wrap) relative = cell.wrap_relative(relative);
 
-        Atom* atom = new Atom(atom_id, type_id,
-            {static_cast<float>(relative[0]), static_cast<float>(relative[1]), static_cast<float>(relative[2])},
-            type_name);
-        atoms.push_back(atom);
-        id_atom_map[atom_id] = atom;
+        atom_storage.emplace_back(
+            atom_id, atom_count, type_id, max_val,
+            std::array<float, 3>{{static_cast<float>(relative[0]), static_cast<float>(relative[1]),
+                                  static_cast<float>(relative[2])}},
+            *type_name_ptr);
+        atoms.push_back(&atom_storage.back());
         ++atom_count;
     }
 
@@ -404,8 +486,9 @@ void System::load_xyz(std::ifstream& file) {
     }
 }
 
-void System::load_lammpstrj(std::ifstream& file) {
-    std::string line;
+void System::load_lammpstrj(FastLineReader& reader) {
+    const char* lb = nullptr;
+    const char* le = nullptr;
     total_atoms = 0;
 
     std::vector<std::string> atom_columns;
@@ -417,76 +500,81 @@ void System::load_lammpstrj(std::ifstream& file) {
     double zlo_bound = 0.0, zhi_bound = 0.0;
     double xy = 0.0, xz = 0.0, yz = 0.0;
 
-    while (std::getline(file, line)) {
-        const auto tokens = split_by_space(line);
-        if (tokens.empty() || tokens[0] != "ITEM:") continue;
-        if (tokens.size() < 2) continue;
+    std::string_view tok[32];
 
-        if (tokens[1] == "TIMESTEP") {
-            std::getline(file, line);
+    while (reader.next_line(lb, le)) {
+        const int ntok = split_ws_sv(lb, le, tok, 32);
+        if (ntok < 2 || tok[0] != "ITEM:") continue;
+
+        if (tok[1] == "TIMESTEP") {
+            reader.next_line(lb, le);
             continue;
         }
-        if (tokens[1] == "NUMBER") {
-            if (!std::getline(file, line)) break;
-            const auto count_tokens = split_by_space(line);
-            if (count_tokens.empty()) break;
-            total_atoms = std::stoi(count_tokens[0]);
+        if (tok[1] == "NUMBER") {
+            if (!reader.next_line(lb, le)) break;
+            std::string_view ctok[4];
+            if (split_ws_sv(lb, le, ctok, 4) == 0) break;
+            fast_parse_int(ctok[0], total_atoms);
+            atom_storage.reserve(total_atoms);
             atoms.reserve(total_atoms);
-            bonds.reserve(total_atoms * 3);
-            molecules.reserve(total_atoms / 2);
+            bonds.reserve(static_cast<std::size_t>(total_atoms) * 3);
+            molecules.reserve(static_cast<std::size_t>(total_atoms) / 2 + 1);
             continue;
         }
-        if (tokens[1] == "BOX") {
-            if (tokens.size() < 4 || tokens[2] != "BOUNDS") continue;
-            if (tokens[3] == "general") {
+        if (tok[1] == "BOX") {
+            if (ntok < 4 || tok[2] != "BOUNDS") continue;
+            if (tok[3] == "general") {
                 fmt::print(stderr,
                     "Error: general triclinic LAMMPS dump boxes are not supported; "
                     "write a restricted triclinic dump instead\n");
                 return;
             }
 
-            triclinic = std::find(tokens.begin(), tokens.end(), "xy") != tokens.end();
+            triclinic = false;
+            for (int i = 0; i < ntok; ++i) {
+                if (tok[i] == "xy") { triclinic = true; break; }
+            }
             const int boundary_start = 3 + (triclinic ? 3 : 0);
             for (int i = 0; i < 3; ++i) {
                 const int pos = boundary_start + i;
-                if (pos < static_cast<int>(tokens.size()) && !tokens[pos].empty()) {
-                    const char flag = static_cast<char>(std::tolower(static_cast<unsigned char>(tokens[pos][0])));
+                if (pos < ntok && !tok[pos].empty()) {
+                    const char flag = static_cast<char>(std::tolower(static_cast<unsigned char>(tok[pos][0])));
                     if (flag == 'p') pbc[i] = true;
                     else if (flag == 'f') pbc[i] = false;
                 }
             }
 
             for (int dim = 0; dim < 3; ++dim) {
-                if (!std::getline(file, line)) {
+                if (!reader.next_line(lb, le)) {
                     fmt::print(stderr, "Error: truncated LAMMPS dump BOX BOUNDS\n");
                     return;
                 }
-                const auto values = split_by_space(line);
-                if (values.size() < (triclinic ? 3u : 2u)) {
+                std::string_view btok[6];
+                const int nb = split_ws_sv(lb, le, btok, 6);
+                if (nb < (triclinic ? 3 : 2)) {
                     fmt::print(stderr, "Error: invalid LAMMPS dump BOX BOUNDS line\n");
                     return;
                 }
                 if (dim == 0) {
-                    xlo_bound = std::stod(values[0]);
-                    xhi_bound = std::stod(values[1]);
-                    if (triclinic) xy = std::stod(values[2]);
-                }
-                else if (dim == 1) {
-                    ylo_bound = std::stod(values[0]);
-                    yhi_bound = std::stod(values[1]);
-                    if (triclinic) xz = std::stod(values[2]);
-                }
-                else {
-                    zlo_bound = std::stod(values[0]);
-                    zhi_bound = std::stod(values[1]);
-                    if (triclinic) yz = std::stod(values[2]);
+                    fast_parse_double(btok[0], xlo_bound);
+                    fast_parse_double(btok[1], xhi_bound);
+                    if (triclinic) fast_parse_double(btok[2], xy);
+                } else if (dim == 1) {
+                    fast_parse_double(btok[0], ylo_bound);
+                    fast_parse_double(btok[1], yhi_bound);
+                    if (triclinic) fast_parse_double(btok[2], xz);
+                } else {
+                    fast_parse_double(btok[0], zlo_bound);
+                    fast_parse_double(btok[1], zhi_bound);
+                    if (triclinic) fast_parse_double(btok[2], yz);
                 }
             }
             got_box = true;
             continue;
         }
-        if (tokens[1] == "ATOMS") {
-            atom_columns.assign(tokens.begin() + 2, tokens.end());
+        if (tok[1] == "ATOMS") {
+            atom_columns.clear();
+            for (int i = 2; i < ntok; ++i) atom_columns.emplace_back(tok[i]);
             break;
         }
     }
@@ -531,44 +619,24 @@ void System::load_lammpstrj(std::ifstream& file) {
     CoordMode coord_mode = CoordMode::CARTESIAN;
     int x_column = -1, y_column = -1, z_column = -1;
 
-    const int xsu = column_index("xsu");
-    const int ysu = column_index("ysu");
-    const int zsu = column_index("zsu");
-    const int xs = column_index("xs");
-    const int ys = column_index("ys");
-    const int zs = column_index("zs");
-    const int xu = column_index("xu");
-    const int yu = column_index("yu");
-    const int zu = column_index("zu");
-    const int x = column_index("x");
-    const int y = column_index("y");
-    const int z = column_index("z");
+    const int xsu = column_index("xsu"), ysu = column_index("ysu"), zsu = column_index("zsu");
+    const int xs = column_index("xs"), ys = column_index("ys"), zs = column_index("zs");
+    const int xu = column_index("xu"), yu = column_index("yu"), zu = column_index("zu");
+    const int xc = column_index("x"), yc = column_index("y"), zc = column_index("z");
 
     if (xsu >= 0 && ysu >= 0 && zsu >= 0) {
         coord_mode = CoordMode::SCALED_UNWRAPPED;
-        x_column = xsu;
-        y_column = ysu;
-        z_column = zsu;
-    }
-    else if (xs >= 0 && ys >= 0 && zs >= 0) {
+        x_column = xsu; y_column = ysu; z_column = zsu;
+    } else if (xs >= 0 && ys >= 0 && zs >= 0) {
         coord_mode = CoordMode::SCALED;
-        x_column = xs;
-        y_column = ys;
-        z_column = zs;
-    }
-    else if (xu >= 0 && yu >= 0 && zu >= 0) {
+        x_column = xs; y_column = ys; z_column = zs;
+    } else if (xu >= 0 && yu >= 0 && zu >= 0) {
         coord_mode = CoordMode::CARTESIAN_UNWRAPPED;
-        x_column = xu;
-        y_column = yu;
-        z_column = zu;
-    }
-    else if (x >= 0 && y >= 0 && z >= 0) {
+        x_column = xu; y_column = yu; z_column = zu;
+    } else if (xc >= 0 && yc >= 0 && zc >= 0) {
         coord_mode = CoordMode::CARTESIAN;
-        x_column = x;
-        y_column = y;
-        z_column = z;
-    }
-    else {
+        x_column = xc; y_column = yc; z_column = zc;
+    } else {
         fmt::print(stderr, "Error: LAMMPS dump ATOMS has no complete x/y/z column set\n");
         return;
     }
@@ -578,64 +646,101 @@ void System::load_lammpstrj(std::ifstream& file) {
         required_columns = std::max(required_columns, index + 1);
     }
 
-    auto add_type = [&](const std::string& name) -> int {
+    struct TypeCacheEntry {
+        std::string name;
+        int type_id;
+        int max_val;
+    };
+    std::vector<TypeCacheEntry> type_cache;
+    type_cache.reserve(16);
+    for (const auto& [tid, tname] : type_itos) {
+        auto vit = ELEMENT_MAX_VALENCIES.find(tname);
+        int mv = (vit == ELEMENT_MAX_VALENCIES.end()) ? 4 : vit->second;
+        type_cache.push_back({tname, tid, mv});
+        if (static_cast<int>(type_names.size()) <= tid) {
+            type_names.resize(tid + 1);
+            type_max_valence.resize(tid + 1, 4);
+        }
+        type_names[tid] = tname;
+        type_max_valence[tid] = mv;
+    }
+
+    auto resolve_type_sv = [&](std::string_view sv, int& out_tid, int& out_mv) -> const std::string& {
+        for (const auto& e : type_cache) {
+            if (e.name == sv) {
+                out_tid = e.type_id;
+                out_mv = e.max_val;
+                return e.name;
+            }
+        }
+        std::string name(sv);
+        int tid = 0;
         auto found = type_stoi.find(name);
-        if (found != type_stoi.end()) return found->second;
-        const int type_id = System::register_type(name);
-        type_itos[type_id] = name;
-        type_stoi[name] = type_id;
-        total_types = std::max(total_types, type_id);
-        return type_id;
+        if (found != type_stoi.end()) {
+            tid = found->second;
+        } else {
+            tid = System::register_type(name);
+            type_itos[tid] = name;
+            type_stoi[name] = tid;
+            total_types = std::max(total_types, tid);
+        }
+        auto vit = ELEMENT_MAX_VALENCIES.find(name);
+        int mv = (vit == ELEMENT_MAX_VALENCIES.end()) ? 4 : vit->second;
+        if (static_cast<int>(type_names.size()) <= tid) {
+            type_names.resize(tid + 1);
+            type_max_valence.resize(tid + 1, 4);
+        }
+        type_names[tid] = name;
+        type_max_valence[tid] = mv;
+        type_cache.push_back({std::move(name), tid, mv});
+        out_tid = tid;
+        out_mv = mv;
+        return type_cache.back().name;
     };
 
     int atoms_count = 0;
     while (atoms_count < total_atoms) {
-        if (!std::getline(file, line)) break;
-        const auto tokens = split_by_space(line);
-        if (tokens.empty()) continue;
-        if (static_cast<int>(tokens.size()) < required_columns) {
+        if (!reader.next_line(lb, le)) break;
+        const int ntok = split_ws_sv(lb, le, tok, 32);
+        if (ntok == 0) continue;
+        if (ntok < required_columns) {
             fmt::print(stderr, "Error: LAMMPS dump atom line has {} columns, expected at least {}\n",
-                tokens.size(), required_columns);
+                ntok, required_columns);
             return;
         }
 
-        const int atom_id = (id_column >= 0) ? std::stoi(tokens[id_column]) : atoms_count + 1;
+        int atom_id = atoms_count + 1;
+        if (id_column >= 0) fast_parse_int(tok[id_column], atom_id);
+
         int type_id = 0;
-        std::string type_name;
+        int max_val = 4;
+        const std::string* type_name_ptr = nullptr;
 
         if (type_column >= 0) {
-            const std::string raw_type = tokens[type_column];
-            if (is_integer_token(raw_type)) {
-                type_id = std::stoi(raw_type);
-                auto found = type_itos.find(type_id);
-                if (found == type_itos.end()) {
-                    if (element_column >= 0) {
-                        type_name = tokens[element_column];
-                        type_id = add_type(type_name);
-                    }
-                    else {
-                        fmt::print(stderr,
-                            "Error: LAMMPS dump type {} has no element mapping; provide --types/-t\n", type_id);
-                        return;
-                    }
+            const std::string_view raw_type = tok[type_column];
+            if (is_uint_sv(raw_type)) {
+                fast_parse_int(raw_type, type_id);
+                if (type_id > 0 && type_id < static_cast<int>(type_names.size()) && !type_names[type_id].empty()) {
+                    type_name_ptr = &type_names[type_id];
+                    max_val = type_max_valence[type_id];
+                } else if (element_column >= 0) {
+                    type_name_ptr = &resolve_type_sv(tok[element_column], type_id, max_val);
+                } else {
+                    fmt::print(stderr,
+                        "Error: LAMMPS dump type {} has no element mapping; provide --types/-t\n", type_id);
+                    return;
                 }
-                else {
-                    type_name = found->second;
-                }
+            } else {
+                type_name_ptr = &resolve_type_sv(raw_type, type_id, max_val);
             }
-            else {
-                type_name = raw_type;
-                type_id = add_type(type_name);
-            }
-        }
-        else {
-            type_name = tokens[element_column];
-            type_id = add_type(type_name);
+        } else {
+            type_name_ptr = &resolve_type_sv(tok[element_column], type_id, max_val);
         }
 
-        const double c0 = std::stod(tokens[x_column]);
-        const double c1 = std::stod(tokens[y_column]);
-        const double c2 = std::stod(tokens[z_column]);
+        double c0 = 0.0, c1 = 0.0, c2 = 0.0;
+        fast_parse_double(tok[x_column], c0);
+        fast_parse_double(tok[y_column], c1);
+        fast_parse_double(tok[z_column], c2);
         std::array<double, 3> relative{{0.0, 0.0, 0.0}};
 
         if (coord_mode == CoordMode::SCALED || coord_mode == CoordMode::SCALED_UNWRAPPED) {
@@ -646,19 +751,19 @@ void System::load_lammpstrj(std::ifstream& file) {
                 }
             }
             relative = cell.cartesian(fractional);
-        }
-        else {
+        } else {
             relative = {c0 - cell.origin[0], c1 - cell.origin[1], c2 - cell.origin[2]};
             if (coord_mode == CoordMode::CARTESIAN) {
                 relative = cell.wrap_relative(relative);
             }
         }
 
-        Atom* atom = new Atom(atom_id, type_id,
-            {static_cast<float>(relative[0]), static_cast<float>(relative[1]), static_cast<float>(relative[2])},
-            type_name);
-        atoms.push_back(atom);
-        id_atom_map[atom_id] = atom;
+        atom_storage.emplace_back(
+            atom_id, atoms_count, type_id, max_val,
+            std::array<float, 3>{{static_cast<float>(relative[0]), static_cast<float>(relative[1]),
+                                  static_cast<float>(relative[2])}},
+            *type_name_ptr);
+        atoms.push_back(&atom_storage.back());
         ++atoms_count;
     }
 
@@ -667,10 +772,183 @@ void System::load_lammpstrj(std::ifstream& file) {
     }
 }
 
-/**
- * @brief Set atom types and initialize type-related mappings and valences.
- * @param type_names Vector of atom type names.
- */
+void Molecule::update_topology_fast(const std::vector<std::string>& type_names,
+                                    const std::vector<int>& type_display_order,
+                                    std::vector<int>& local_atom_index_scratch) {
+    const std::size_t n_atoms = mol_atoms.size();
+    const std::size_t n_types = type_names.size();
+
+    // Direct formula construction (zero parse_formula round-trip)
+    int small_counts[64];
+    std::vector<int> dyn_counts;
+    int* counts = small_counts;
+    if (n_types <= 64) {
+        std::memset(small_counts, 0, n_types * sizeof(int));
+    } else {
+        dyn_counts.assign(n_types, 0);
+        counts = dyn_counts.data();
+    }
+
+    for (Atom* a : mol_atoms) {
+        counts[a->type_id]++;
+        a->belong_molecule = this;
+    }
+
+    formula.clear();
+    if (FLAG_DUMP_XYZ) types_nums.clear();
+    for (int tid : type_display_order) {
+        const int c = counts[tid];
+        if (c > 0) {
+            formula += type_names[tid];
+            if (c > 1) append_int_str(formula, c);
+            if (FLAG_DUMP_XYZ) types_nums[type_names[tid]] = c;
+        }
+    }
+
+    // Fast path: 1-atom molecule (radicals/monoatomic species)
+    if (n_atoms == 1) {
+        smiles = "[";
+        smiles += normalize_single_symbol(mol_atoms[0]->type_name);
+        smiles += "]";
+        structure_id = reax_smiles::smiles_id(smiles);
+        hash = reax_string_hash(formula);
+        return;
+    }
+
+    // >200 atoms: formula-level identity, no SMILES (kerogen/polymer regime).
+    if (n_atoms > reax_smiles::kMaxSmilesAtoms) {
+        smiles.clear();
+        structure_id = reax_smiles::formula_id(formula);
+        hash = reax_string_hash(formula);
+        return;
+    }
+
+    // Fast path for 1-heavy-atom and 2-heavy-atom molecules (covers ~90% of MD species)
+    auto is_H_atom = [](const Atom* a) -> bool {
+        return a->type_name.size() == 1 && (a->type_name[0] == 'H' || a->type_name[0] == 'h');
+    };
+    Atom* heavy[2] = {nullptr, nullptr};
+    int heavy_count = 0;
+    for (Atom* a : mol_atoms) {
+        if (is_H_atom(a) && a->bonded_atoms.size() == 1 && !is_H_atom(a->bonded_atoms[0])) {
+            continue;  // suppressed terminal H
+        }
+        if (heavy_count < 2) heavy[heavy_count] = a;
+        ++heavy_count;
+        if (heavy_count > 2) break;
+    }
+
+    auto append_heavy_tok = [](std::string& out, const std::string& sym, int deg) {
+        int chg = 0;
+        if (sym.size() == 1) {
+            if (sym[0] == 'N' && deg > 3) chg = deg - 3;
+            else if (sym[0] == 'O' && deg > 2) chg = deg - 2;
+        }
+        out.push_back('[');
+        out += sym;
+        if (chg > 0) {
+            out.push_back('+');
+            if (chg > 1) append_int_str(out, chg);
+        }
+        out.push_back(']');
+    };
+
+    if (heavy_count == 1) {
+        Atom* h0 = heavy[0];
+        const std::string sym = normalize_single_symbol(h0->type_name);
+        const int hc = static_cast<int>(n_atoms) - 1;
+        smiles.clear();
+        smiles.reserve(8 + static_cast<std::size_t>(hc) * 5);
+        append_heavy_tok(smiles, sym, static_cast<int>(h0->bonded_atoms.size()));
+        for (int i = 0; i < hc; ++i) smiles += "([H])";
+        structure_id = reax_smiles::smiles_id(smiles);
+        hash = reax_string_hash(formula);
+        return;
+    }
+
+    if (heavy_count == 2 && heavy[0]->bonded_atoms.contains(heavy[1])) {
+        Atom* h0 = heavy[0];
+        Atom* h1 = heavy[1];
+        const std::string sym0 = normalize_single_symbol(h0->type_name);
+        const std::string sym1 = normalize_single_symbol(h1->type_name);
+        const int deg0 = static_cast<int>(h0->bonded_atoms.size());
+        const int deg1 = static_cast<int>(h1->bonded_atoms.size());
+        const int hc0 = deg0 - 1;
+        const int hc1 = deg1 - 1;
+
+        auto emit_pair = [&](const std::string& sa, int dega, int hca,
+                             const std::string& sb, int degb, int hcb) {
+            std::string s;
+            s.reserve(16 + static_cast<std::size_t>(hca + hcb) * 5);
+            append_heavy_tok(s, sa, dega);
+            for (int i = 0; i < hca; ++i) s += "([H])";
+            append_heavy_tok(s, sb, degb);
+            for (int i = 0; i < hcb; ++i) s += "([H])";
+            return s;
+        };
+
+        int cmp = 0;
+        if (sym0 != sym1) cmp = (sym0 < sym1) ? -1 : 1;
+        else if (hc0 != hc1) cmp = (hc0 < hc1) ? -1 : 1;
+
+        if (cmp < 0) {
+            smiles = emit_pair(sym0, deg0, hc0, sym1, deg1, hc1);
+        } else if (cmp > 0) {
+            smiles = emit_pair(sym1, deg1, hc1, sym0, deg0, hc0);
+        } else {
+            std::string s01 = emit_pair(sym0, deg0, hc0, sym1, deg1, hc1);
+            std::string s10 = emit_pair(sym1, deg1, hc1, sym0, deg0, hc0);
+            smiles = (s01 < s10) ? std::move(s01) : std::move(s10);
+        }
+        structure_id = reax_smiles::smiles_id(smiles);
+        hash = reax_string_hash(formula);
+        return;
+    }
+
+    // Sort atoms by id for deterministic SMILES input
+    std::vector<Atom*> sorted_atoms = mol_atoms;
+    std::sort(sorted_atoms.begin(), sorted_atoms.end(),
+        [](const Atom* a, const Atom* b) { return a->id < b->id; });
+
+    std::vector<reax_smiles::Atom> smiles_atoms;
+    smiles_atoms.reserve(n_atoms);
+    for (int i = 0; i < static_cast<int>(n_atoms); ++i) {
+        Atom* a = sorted_atoms[i];
+        local_atom_index_scratch[a->index] = i;
+        const std::string& element = a->type_name;
+        const int valence = static_cast<int>(a->bonded_atoms.size());
+        int charge = 0;
+        if (element.size() == 1) {
+            if (element[0] == 'N' && valence > 3) charge = valence - 3;
+            else if (element[0] == 'O' && valence > 2) charge = valence - 2;
+        }
+        smiles_atoms.push_back({i, element, charge});
+    }
+
+    std::vector<reax_smiles::Bond> smiles_bonds;
+    smiles_bonds.reserve(mol_bonds.size());
+    for (const Bond* bond : mol_bonds) {
+        const int i = local_atom_index_scratch[bond->atom_i->index];
+        const int j = local_atom_index_scratch[bond->atom_j->index];
+        smiles_bonds.push_back({i, j});
+    }
+    std::sort(smiles_bonds.begin(), smiles_bonds.end(), [](const auto& a, const auto& b) {
+        if (a.i != b.i) return a.i < b.i;
+        return a.j < b.j;
+    });
+
+    reax_smiles::Result result = reax_smiles::canonical_smiles(smiles_atoms, smiles_bonds);
+    if (result.fallback || result.smiles.empty()) {
+        smiles.clear();
+        structure_id = reax_smiles::formula_id(formula);
+    } else {
+        smiles = std::move(result.smiles);
+        structure_id = reax_smiles::smiles_id(smiles);
+    }
+
+    hash = reax_string_hash(formula);
+}
+
 void Molecule::update_topology() {
     types_nums.clear();
     std::string mol_formula;
@@ -682,7 +960,6 @@ void Molecule::update_topology() {
     }
     formula = rename_formula(mol_formula, ELEMENT_DISPLAY_ORDER);
 
-    // >200 atoms: formula-level identity, no SMILES (kerogen/polymer regime).
     if (mol_atoms.size() > reax_smiles::kMaxSmilesAtoms) {
         smiles.clear();
         structure_id = reax_smiles::formula_id(formula);
@@ -691,7 +968,7 @@ void Molecule::update_topology() {
         return;
     }
 
-    std::vector<Atom*> atoms(mol_atoms.begin(), mol_atoms.end());
+    std::vector<Atom*> atoms = mol_atoms;
     std::sort(atoms.begin(), atoms.end(),
         [](const Atom* a, const Atom* b) { return a->id < b->id; });
 
@@ -700,20 +977,11 @@ void Molecule::update_topology() {
         atom_index[atoms[i]] = i;
     }
 
-    std::map<const Atom*, int> degree;
-    for (const Bond* bond : mol_bonds) {
-        degree[bond->atom_i]++;
-        degree[bond->atom_j]++;
-    }
-
     std::vector<reax_smiles::Atom> smiles_atoms;
     smiles_atoms.reserve(atoms.size());
     for (int i = 0; i < static_cast<int>(atoms.size()); ++i) {
         const std::string& element = atoms[i]->type_name;
-        int valence = degree[atoms[i]];
-        // Formal charges are only used to keep standard-valence SMILES
-        // parseable; they are not a charge-equilibration model. ReaxFF
-        // ammonium (N valence 4) and oxonium (O valence 3) are common.
+        int valence = static_cast<int>(atoms[i]->bonded_atoms.size());
         int charge = 0;
         if (element == "N" && valence > 3) charge = valence - 3;
         else if (element == "O" && valence > 2) charge = valence - 2;
@@ -742,13 +1010,14 @@ void Molecule::update_topology() {
         structure_id = reax_smiles::smiles_id(smiles);
     }
 
-    hash = reax_string_hash(formula);  // legacy formula hash, kept for now
+    hash = reax_string_hash(formula);
     for (auto& atom : mol_atoms) {
         atom->belong_molecule = this;
     }
 }
 
 void System::reset_type_registry() {
+    std::lock_guard<std::mutex> lock(type_registry_mutex);
     global_type_stoi.clear();
     global_type_itos.clear();
     int type_id = 0;
@@ -762,7 +1031,19 @@ void System::reset_type_registry() {
 }
 
 int System::register_type(const std::string& name) {
-    if (!global_type_registry_initialized) reset_type_registry();
+    std::lock_guard<std::mutex> lock(type_registry_mutex);
+    if (!global_type_registry_initialized) {
+        global_type_stoi.clear();
+        global_type_itos.clear();
+        int type_id = 0;
+        for (const auto& n : INPUT_ELEMENT_TYPES) {
+            if (n.empty() || global_type_stoi.find(n) != global_type_stoi.end()) continue;
+            ++type_id;
+            global_type_stoi[n] = type_id;
+            global_type_itos[type_id] = n;
+        }
+        global_type_registry_initialized = true;
+    }
     auto found = global_type_stoi.find(name);
     if (found != global_type_stoi.end()) return found->second;
 
@@ -774,7 +1055,19 @@ int System::register_type(const std::string& name) {
 }
 
 void System::set_types() {
-    if (!global_type_registry_initialized) reset_type_registry();
+    std::lock_guard<std::mutex> lock(type_registry_mutex);
+    if (!global_type_registry_initialized) {
+        global_type_stoi.clear();
+        global_type_itos.clear();
+        int type_id = 0;
+        for (const auto& n : INPUT_ELEMENT_TYPES) {
+            if (n.empty() || global_type_stoi.find(n) != global_type_stoi.end()) continue;
+            ++type_id;
+            global_type_stoi[n] = type_id;
+            global_type_itos[type_id] = n;
+        }
+        global_type_registry_initialized = true;
+    }
 
     type_stoi = global_type_stoi;
     type_itos = global_type_itos;
@@ -782,16 +1075,12 @@ void System::set_types() {
 
     for (const auto& pair : type_itos) {
         const std::string& name = pair.second;
-        // Initialize ELEMENT_MAX_VALENCIES for each type.
         if (ELEMENT_MAX_VALENCIES.find(name) == ELEMENT_MAX_VALENCIES.end()) {
-            ELEMENT_MAX_VALENCIES[name] = 4;  // Default max valence
+            ELEMENT_MAX_VALENCIES[name] = 4;
         }
     }
 }
 
-/**
- * @brief Print system summary for the current frame, including atom, bond, molecule, and ring counts.
- */
 void System::finish() {
     std::string header = fmt::format("{:<8} {:<8} {:<8} {:<8}", "Frame", "Atoms", "Bonds", "Mols");
     std::string formatting = "{:<8} {:<8} {:<8} {:<8} {}";
@@ -834,59 +1123,47 @@ void System::finish() {
     }
 
     static int has_warned_atom_lost = 5;
-    if (prev_sys != nullptr) {
-        if (prev_sys->atoms.size() != atoms.size() && has_warned_atom_lost > 0) {
+    const bool check_prev = has_prev_atom_count || (prev_sys != nullptr);
+    const std::size_t prev_n = has_prev_atom_count ? prev_atom_count : (prev_sys ? prev_sys->atoms.size() : 0);
+    if (check_prev) {
+        if (prev_n != atoms.size() && has_warned_atom_lost > 0) {
             fmt::print("**** WARNING **** : Detected ATOM LOST, reactions may be inaccurate!\n");
             has_warned_atom_lost--;
         }
-        else if (prev_sys->atoms.size() != atoms.size() && has_warned_atom_lost == 0) {
+        else if (prev_n != atoms.size() && has_warned_atom_lost == 0) {
             fmt::print("**** WARNING **** : No more ATOM LOST warnings, you'd better know what you are doing!\n");
             has_warned_atom_lost--;
         }
     }
 }
 
-/**
- * @brief Naive neighbor search for systems without periodic boundaries.
- *        Populates each atom's neighbor list based on a cutoff radius.
- */
 void System::search_neigh_naive() {
-    float radius_sq = neigh_radius * neigh_radius;
-    float dist_sq;
-    // Naive search for test
+    const float radius_sq = neigh_radius * neigh_radius;
+    const std::size_t n = atoms.size();
+    const std::size_t max_n = static_cast<std::size_t>(MAX_NEIGH);
+    const bool use_cell = cell.valid;
 
-    // Define a function pointer type for distance calculation function
-    for (auto& curr_atom : atoms) {
-        for (auto& other_atom : atoms) {
-            if (curr_atom == other_atom) continue;
-
-            dist_sq = cell.valid ? cell.distance_sq(curr_atom->coord, other_atom->coord)
-                                 : distance_sq(curr_atom->coord, other_atom->coord);
-            if (dist_sq <= radius_sq) {
-                curr_atom->neighs.insert(other_atom);
-            }
-            if (curr_atom->neighs.size() >= MAX_NEIGH) {
-                continue;
+    for (std::size_t i = 0; i < n; ++i) {
+        Atom* ai = atoms[i];
+        const auto ri = ai->coord;
+        for (std::size_t j = i + 1; j < n; ++j) {
+            Atom* aj = atoms[j];
+            const float d2 = use_cell ? cell.distance_sq(ri, aj->coord) : distance_sq(ri, aj->coord);
+            if (d2 <= radius_sq) {
+                if (ai->neighs.size() < max_n) ai->neighs.push_back({aj, d2});
+                if (aj->neighs.size() < max_n) aj->neighs.push_back({ai, d2});
             }
         }
     }
 }
 
-/**
- * @brief Use cell list algorithm to search for neighbors within a cutoff radius.
- */
 void System::search_neigh_cell_list() {
     Cell_list cell_list(atoms, neigh_radius, cell, MAX_NEIGH);
-    for (auto& atom : atoms) {
-        cell_list.search_neighbors(atom);
-    }
+    cell_list.search_all_neighbors();
 }
 
-/**
- * @brief Selects the appropriate neighbor search method based on boundary conditions.
- */
 void System::search_neigh() {
-    if (cell.valid && cell.periodic[0] && cell.periodic[1] && cell.periodic[2]) {
+    if (cell.valid) {
         search_neigh_cell_list();
     }
     else {
@@ -894,172 +1171,152 @@ void System::search_neigh() {
     }
 }
 
-/**
- * @brief Build bonds between atoms based on distance and type-dependent radii.
- *        Ensures valence limits and updates bond/atom connectivity.
- */
 void System::build_bonds_by_radius() {
-    // prepare types and radius.
-
-    // compute.
-    float bond_r;
-    float bond_sq;
-    float dist_sq;
-    float relative_sq;
-
-    Atom* tmp_neigh;
     std::vector<std::pair<Atom*, float>> candidate_id_relative_sq;
     candidate_id_relative_sq.reserve(MAX_NEIGH);
 
-    std::pair<int, int> type_idx;
+    const float* rsq_tbl = bond_rsq_flat.data();
+    int* cnt_tbl = bond_counts_flat.data();
+    const int stride = type_stride;
+    const uint8_t* is_x = type_is_X.data();
 
-    for (auto& atom : atoms) {
-        // Skip X atoms and atoms that reached max valence
-        if (type_itos[atom->type_id] == "X" || atom->bonded_atoms.size() >= atom->max_valence) continue;
+    for (Atom* atom : atoms) {
+        const int ti = atom->type_id;
+        if (is_x[ti] || static_cast<int>(atom->bonded_atoms.size()) >= atom->max_valence) continue;
 
-        for (auto& neigh : atom->neighs) {
-            type_idx = { atom->type_id, neigh->type_id };
-            bond_sq = bond_radius_sq[type_idx];
-
-            if (bond_sq <= 0) continue;
-
-            if (cell.valid) {
-                dist_sq = cell.distance_sq(atom->coord, neigh->coord);
-            }
-            else {
-                dist_sq = distance_sq(atom->coord, neigh->coord);
-            }
-
-            if (dist_sq > bond_sq) continue;
-
-            relative_sq = dist_sq / bond_sq;
-
-            if (relative_sq < 1.0f) {
-                candidate_id_relative_sq.emplace_back(std::pair(neigh, relative_sq));
-            }
+        const float* row_rsq = rsq_tbl + ti * stride;
+        for (const auto& [neigh, dist_sq] : atom->neighs) {
+            const float bond_sq = row_rsq[neigh->type_id];
+            if (bond_sq <= 0.0f || dist_sq >= bond_sq) continue;
+            candidate_id_relative_sq.emplace_back(neigh, dist_sq / bond_sq);
         }
 
-        std::sort(candidate_id_relative_sq.begin(), candidate_id_relative_sq.end(),
-            [](const auto& a, const auto& b) { return a.second < b.second; });
+        if (candidate_id_relative_sq.size() > 1) {
+            std::sort(candidate_id_relative_sq.begin(), candidate_id_relative_sq.end(),
+                [](const auto& a, const auto& b) { return a.second < b.second; });
+        }
 
-        for (size_t tmp_id = 0; tmp_id < candidate_id_relative_sq.size(); tmp_id++) {
-            if (atom->bonded_atoms.size() >= atom->max_valence) break;
+        for (const auto& [tmp_neigh, _] : candidate_id_relative_sq) {
+            if (static_cast<int>(atom->bonded_atoms.size()) >= atom->max_valence) break;
+            if (atom->bonded_atoms.contains(tmp_neigh)) continue;
+            if (static_cast<int>(tmp_neigh->bonded_atoms.size()) >= tmp_neigh->max_valence) continue;
 
-            tmp_neigh = candidate_id_relative_sq[tmp_id].first;
+            bond_storage.emplace_back(atom, tmp_neigh);
+            Bond* bond = &bond_storage.back();
+            cnt_tbl[ti * stride + tmp_neigh->type_id]++;
 
-            if (atom->bonded_atoms.find(tmp_neigh) != atom->bonded_atoms.end()) continue;
-
-            if (tmp_neigh->bonded_atoms.size() >= tmp_neigh->max_valence) continue;
-
-            Bond* bond = new Bond(atom, tmp_neigh);
-            bond_type_counts[std::pair(atom->type_id, tmp_neigh->type_id)]++;
-
-            bonds.emplace_back(bond);
-            atom->bonds.insert(bond);
-            tmp_neigh->bonds.insert(bond);
-            atom->bonded_atoms.insert(tmp_neigh);
-            tmp_neigh->bonded_atoms.insert(atom);
+            bonds.push_back(bond);
+            atom->bonds.push_back(bond);
+            tmp_neigh->bonds.push_back(bond);
+            atom->bonded_atoms.push_back(tmp_neigh);
+            tmp_neigh->bonded_atoms.push_back(atom);
         }
 
         candidate_id_relative_sq.clear();
     }
+
+    // Sync flat bond counts to bond_type_counts map
+    for (int i = 1; i <= total_types; ++i) {
+        for (int j = 1; j <= total_types; ++j) {
+            bond_type_counts[{i, j}] = static_cast<float>(cnt_tbl[i * stride + j]);
+        }
+    }
 }
 
-/**
- * @brief Build molecules by grouping bonded atoms and maximizing bond orders within valence constraints.
- */
 void System::build_molecules() {
-    std::set<Atom*> visited;
+    const std::size_t n = atoms.size();
+    std::vector<uint8_t> visited(n, 0);
+    std::vector<Atom*> stack;
+    stack.reserve(64);
     int new_mol_id = 0;
 
-    for (auto& atom : atoms) {
-        if (visited.find(atom) == visited.end())  // If not visited
-        {
-            new_mol_id++;
-            Molecule* new_mol = new Molecule(new_mol_id);
-            dfs(atom, visited, new_mol);
-            molecules.push_back(new_mol);
-        }
-    }
+    for (Atom* start_atom : atoms) {
+        if (visited[start_atom->index]) continue;
 
-    // Weighing bonds
-    // Maximize total weight of edges (bond orders)
-    // Constraint: each atom's valence can not exceeded.
-    std::map<Atom*, int> atom_valence_residual;
-    for (auto& atom : atoms) {
-        atom_valence_residual[atom] = atom->max_valence - atom->bonded_atoms.size();
-    }
+        ++new_mol_id;
+        mol_storage.emplace_back(new_mol_id);
+        Molecule* new_mol = &mol_storage.back();
 
-    int current_weight_gain = 0;
+        visited[start_atom->index] = 1;
+        stack.push_back(start_atom);
 
-    for (auto& molecule : molecules) {
-        // Skip single atom molecules and molecules containing X atoms
-        if (molecule->mol_atoms.size() == 1) continue;
+        while (!stack.empty()) {
+            Atom* curr = stack.back();
+            stack.pop_back();
+            new_mol->mol_atoms.push_back(curr);
+            new_mol->atom_ids.push_back(curr->id);
 
-        // Greedy algorithm.
-        while (true) {
-            current_weight_gain = 0;
-
-            for (auto& bond : molecule->mol_bonds) {
-                if (atom_valence_residual[bond->atom_i] > 0 && atom_valence_residual[bond->atom_j] > 0) {
-                    current_weight_gain += 2;
-                    bond->order++;
-                    atom_valence_residual[bond->atom_i]--;
-                    atom_valence_residual[bond->atom_j]--;
-
-                    // We do not consider 4+ bonds, they merely exist.
-                    if (bond->order >= 3) continue;
+            for (Bond* bond : curr->bonds) {
+                if (bond->atom_i == curr) {
+                    new_mol->mol_bonds.push_back(bond);
+                }
+                Atom* other = (bond->atom_i == curr) ? bond->atom_j : bond->atom_i;
+                if (!visited[other->index]) {
+                    visited[other->index] = 1;
+                    stack.push_back(other);
                 }
             }
+        }
 
-            if (current_weight_gain == 0) {
-                break;
+        molecules.push_back(new_mol);
+    }
+
+    // Weighing bonds: greedy bond-order assignment within valence constraints.
+    std::vector<int> atom_valence_residual(n);
+    for (Atom* atom : atoms) {
+        atom_valence_residual[atom->index] = atom->max_valence - static_cast<int>(atom->bonded_atoms.size());
+    }
+
+    for (Molecule* molecule : molecules) {
+        if (molecule->mol_atoms.size() <= 1) continue;
+
+        while (true) {
+            int current_weight_gain = 0;
+            for (Bond* bond : molecule->mol_bonds) {
+                const int idx_i = bond->atom_i->index;
+                const int idx_j = bond->atom_j->index;
+                if (atom_valence_residual[idx_i] > 0 && atom_valence_residual[idx_j] > 0) {
+                    current_weight_gain += 2;
+                    bond->order++;
+                    atom_valence_residual[idx_i]--;
+                    atom_valence_residual[idx_j]--;
+                }
             }
+            if (current_weight_gain == 0) break;
         }
     }
 
-    atom_valence_residual.clear();
-
-    for (auto& molecule : molecules) {
-        molecule->update_topology();
-        id_mol_map[molecule->id] = molecule;
+    // Build type display order once per frame
+    std::vector<int> type_display_order;
+    type_display_order.reserve(total_types);
+    for (int tid = 1; tid <= total_types; ++tid) {
+        if (tid < static_cast<int>(type_names.size()) && !type_names[tid].empty()) {
+            type_display_order.push_back(tid);
+        }
     }
+    auto display_index = [&](int tid) -> int {
+        const std::string& elem = type_names[tid];
+        auto it = std::find(ELEMENT_DISPLAY_ORDER.begin(), ELEMENT_DISPLAY_ORDER.end(), elem);
+        return (it == ELEMENT_DISPLAY_ORDER.end())
+                   ? static_cast<int>(ELEMENT_DISPLAY_ORDER.size())
+                   : static_cast<int>(it - ELEMENT_DISPLAY_ORDER.begin());
+    };
+    std::sort(type_display_order.begin(), type_display_order.end(), [&](int a, int b) {
+        const int da = display_index(a);
+        const int db = display_index(b);
+        if (da != db) return da < db;
+        return type_names[a] < type_names[b];
+    });
 
-    visited.clear();
-}
-
-/**
- * @brief Depth-first search to collect all atoms and bonds in a molecule starting from a given atom.
- * @param atom Starting atom for DFS.
- * @param visited Set of already visited atoms.
- * @param curr_mol Molecule object being constructed.
- */
-void System::dfs(Atom* atom, std::set<Atom*>& visited, Molecule* curr_mol) {
-    visited.insert(atom);
-    curr_mol->mol_atoms.insert(atom);
-    curr_mol->atom_ids.insert(atom->id);
-
-    for (auto& bond : atom->bonds) {
-        curr_mol->mol_bonds.insert(bond);
-        // One of atom_i and atom_j is the atom itself.
-        if (visited.find(bond->atom_i) == visited.end()) {
-            dfs(bond->atom_i, visited, curr_mol);
-            continue;
+    std::vector<int> local_atom_index_scratch(n, -1);
+    for (Molecule* molecule : molecules) {
+        if (molecule->atom_ids.size() > 1) {
+            std::sort(molecule->atom_ids.begin(), molecule->atom_ids.end());
         }
-        if (visited.find(bond->atom_j) == visited.end()) {
-            dfs(bond->atom_j, visited, curr_mol);
-        }
+        molecule->update_topology_fast(type_names, type_display_order, local_atom_index_scratch);
     }
 }
 
-/**
- * @brief Dump the current system as a LAMMPS data file for testing.
- *
- * Molecule-ID column: by default each independent molecule gets an id sorted by
- * atom count (largest first).  With --mark-ring-atoms the column is instead the
- * atom's smallest ring size, matching the legacy "use molid for ring marking"
- * behaviour.  Angles and dihedrals are written as topology-only sections.
- */
 void System::dump_lammps_data() {
     if ((frame_id - 1) % DUMP_STEPS != 0) return;
 
@@ -1205,7 +1462,7 @@ void System::dump_lammps_data() {
     else {
         for (Molecule* molecule : molecules_by_size()) {
             const int molid = dump_ids.at(molecule);
-            std::vector<Atom*> sorted_atoms(molecule->mol_atoms.begin(), molecule->mol_atoms.end());
+            std::vector<Atom*> sorted_atoms = molecule->mol_atoms;
             std::sort(sorted_atoms.begin(), sorted_atoms.end(),
                 [](const Atom* a, const Atom* b) { return a->id < b->id; });
             for (Atom* atom : sorted_atoms) {
@@ -1245,9 +1502,7 @@ void System::dump_lammps_data() {
 std::vector<Molecule*> System::molecules_by_size() const {
     std::vector<Molecule*> sorted = molecules;
     auto min_atom_id = [](const Molecule* molecule) {
-        int result = std::numeric_limits<int>::max();
-        for (int id : molecule->atom_ids) result = std::min(result, id);
-        return result;
+        return molecule->atom_ids.empty() ? std::numeric_limits<int>::max() : molecule->atom_ids.front();
     };
     std::sort(sorted.begin(), sorted.end(), [&](const Molecule* a, const Molecule* b) {
         if (a->mol_atoms.size() != b->mol_atoms.size()) return a->mol_atoms.size() > b->mol_atoms.size();
@@ -1368,40 +1623,37 @@ void System::dump_xyz_marked(FILE* file, const std::vector<std::string>& element
     }
 }
 
-/**
- * @brief Process the current system: neighbor search, bond building, molecule construction, and ring counting.
- */
 void System::process_this() {
-    // define bond radius for each type.
-
-    std::map<int, float> atomic_radius;
-    float bond_radius = 0.0f;
-
-    for (auto& pair : type_stoi) {
-        std::string typ_s = pair.first;
-        int typ_i = pair.second;
-
-        // pair.first: string type, pair.second: int type
-        if (ELEMENT_ATOMIC_RADII.find(typ_s) != ELEMENT_ATOMIC_RADII.end())
-            atomic_radius[typ_i] = ELEMENT_ATOMIC_RADII.at(typ_s);
-        else
-            atomic_radius[typ_i] = ELEMENT_ATOMIC_RADII.at("X");
+    type_stride = total_types + 1;
+    std::vector<float> atomic_radius(type_stride, 0.0f);
+    type_is_X.assign(type_stride, 0);
+    if (static_cast<int>(type_names.size()) < type_stride) {
+        type_names.resize(type_stride);
     }
+
+    for (const auto& [typ_s, typ_i] : type_stoi) {
+        type_names[typ_i] = typ_s;
+        if (typ_s == "X") type_is_X[typ_i] = 1;
+        auto it = ELEMENT_ATOMIC_RADII.find(typ_s);
+        atomic_radius[typ_i] = (it != ELEMENT_ATOMIC_RADII.end()) ? it->second : ELEMENT_ATOMIC_RADII.at("X");
+    }
+
+    bond_rsq_flat.assign(static_cast<std::size_t>(type_stride) * type_stride, 0.0f);
+    bond_counts_flat.assign(static_cast<std::size_t>(type_stride) * type_stride, 0);
 
     for (int type_i = 1; type_i <= total_types; type_i++) {
         for (int type_j = 1; type_j <= total_types; type_j++) {
-            std::pair<int, int> pair_ij = { type_i, type_j };
-            if (atomic_radius[type_i] == 0.0f || atomic_radius[type_j] == 0.0f) {
-                bond_radius = 0.0f;
-            }
-            else {
+            float bond_radius = 0.0f;
+            if (atomic_radius[type_i] != 0.0f && atomic_radius[type_j] != 0.0f) {
                 bond_radius = 0.5f * (atomic_radius[type_i] + atomic_radius[type_j]) * RVDW_FACTOR;
             }
             if (bond_radius > neigh_radius) {
                 neigh_radius = bond_radius;
             }
-            bond_radius_sq[pair_ij] = bond_radius * bond_radius;
-            bond_type_counts[pair_ij] = 0;
+            const float rsq = bond_radius * bond_radius;
+            bond_rsq_flat[type_i * type_stride + type_j] = rsq;
+            bond_radius_sq[{type_i, type_j}] = rsq;
+            bond_type_counts[{type_i, type_j}] = 0;
         }
     }
 
@@ -1414,224 +1666,298 @@ void System::process_this() {
     }
 }
 
-/**
- * @brief Process the current system frame for ReaxFF analysis, including formula extraction and reaction tracking.
- *        Thread-safe import of frame formulas and molecule comparison with previous frame.
- */
-void System::process_counters() {
-    std::vector<SpeciesRecord> frame_species(molecules.size());
-    std::map<std::string, int> bond_count_map;
-    std::map<std::string, int> ring_count_map;
-    std::map<std::string, int> atom_bonded_num_count_map;
+void System::prepare_counters() {
+    prepared_species_counts.clear();
+    prepared_bond_counts.clear();
+    prepared_ring_counts.clear();
+    prepared_atom_bonded_num_counts.clear();
 
-    // Structural species records: id + formula + canonical SMILES.
-    for (size_t i = 0; i < molecules.size(); i++) {
-        frame_species[i] = {
-            molecules[i]->structure_id,
-            molecules[i]->formula,
-            molecules[i]->smiles,
-        };
+    // Aggregate species by structure_id in parallel per frame
+    std::unordered_map<std::uint64_t, std::size_t> seen_idx;
+    seen_idx.reserve(std::min<std::size_t>(molecules.size(), 256));
+    for (const Molecule* mol : molecules) {
+        auto [it, inserted] = seen_idx.emplace(mol->structure_id, prepared_species_counts.size());
+        if (inserted) {
+            prepared_species_counts.push_back({{mol->structure_id, mol->formula, mol->smiles}, 1});
+        } else {
+            prepared_species_counts[it->second].count += 1;
+        }
     }
 
     // Bonds
     for (const auto& [ij, count] : bond_type_counts) {
-        std::string type_a = std::max(type_itos[ij.first], type_itos[ij.second]);
-        std::string type_b = std::min(type_itos[ij.first], type_itos[ij.second]);
-
-        std::string key = fmt::format("{}-{}", type_a, type_b);
-
-        if (bond_count_map.find(key) == bond_count_map.end()) {
-            bond_count_map[key] = count;
-        }
-        else {
-            bond_count_map[key] += count;
-        }
+        const std::string& sa = type_names[ij.first];
+        const std::string& sb = type_names[ij.second];
+        const std::string& type_a = (sa >= sb) ? sa : sb;
+        const std::string& type_b = (sa >= sb) ? sb : sa;
+        std::string key = type_a + "-" + type_b;
+        prepared_bond_counts[key] += static_cast<int>(count);
     }
 
-    // Atom bonded nums
-    std::map<std::pair<int, int>, int> tmp_atom_bonded_num_count;
+    // Atom bonded nums (flat array instead of std::map per atom)
+    int max_v_global = 0;
+    for (const auto& [tid, tname] : type_itos) {
+        auto it = ELEMENT_MAX_VALENCIES.find(tname);
+        int mv = (it == ELEMENT_MAX_VALENCIES.end()) ? 4 : it->second;
+        if (mv > max_v_global) max_v_global = mv;
+    }
+    const int v_stride = max_v_global + 2;
+    std::vector<int> bonded_num_flat(static_cast<std::size_t>(total_types + 1) * v_stride, 0);
+    for (const Atom* atom : atoms) {
+        const int deg = static_cast<int>(atom->bonded_atoms.size());
+        if (deg < v_stride) {
+            bonded_num_flat[atom->type_id * v_stride + deg]++;
+        }
+    }
     for (const auto& [type_id, type_string] : type_itos) {
-        int max_valence = ELEMENT_MAX_VALENCIES[type_string];
-        for (size_t valence = 0; valence <= max_valence; valence++) {
-            tmp_atom_bonded_num_count[{type_id, valence}] = 0;
+        auto it = ELEMENT_MAX_VALENCIES.find(type_string);
+        const int mv = (it == ELEMENT_MAX_VALENCIES.end()) ? 4 : it->second;
+        for (int valence = 0; valence <= mv; ++valence) {
+            std::string key = type_string + "-" + std::to_string(valence);
+            prepared_atom_bonded_num_counts[key] = bonded_num_flat[type_id * v_stride + valence];
         }
-    }
-    for (const auto& atom : atoms) {
-        tmp_atom_bonded_num_count[{atom->type_id, atom->bonded_atoms.size()}]++;
-    }
-
-    for (const auto& [id_num, count] : tmp_atom_bonded_num_count) {
-        std::string key = fmt::format("{}-{}", type_itos[id_num.first], id_num.second);
-        atom_bonded_num_count_map[key] = count;
     }
 
     // Rings
     for (const auto& [ring_size, count] : ring_counts) {
-        std::string key = fmt::format("ring size {}", ring_size);
-        ring_count_map[key] = count;
-    }
-
-    // Lock the shared species_counter import operations.
-    {
-        std::lock_guard<std::mutex> lock(species_counter_mutex);
-        species_counter->import_frame_species(frame_id, frame_species);
-        bond_counter->import_frame_values(frame_id, bond_count_map);
-        atom_bonded_num_counter->import_frame_values(frame_id, atom_bonded_num_count_map);
-        ring_counter->import_frame_values(frame_id, ring_count_map);
+        std::string key = "ring size " + std::to_string(ring_size);
+        prepared_ring_counts[key] = count;
     }
 }
 
-inline Atom* System::get_atom_by_id(const int& atom_id) {
-    // Use id_atom_map to find the atom by its id. Return nullptr if not found.
-    auto it = id_atom_map.find(atom_id);
-    if (it != id_atom_map.end()) {
-        return it->second;
-    }
-    else {
-        return nullptr;
-    }
+void System::commit_counters() {
+    species_counter->import_frame_species_counts(frame_id, prepared_species_counts);
+    bond_counter->import_frame_values(frame_id, prepared_bond_counts);
+    atom_bonded_num_counter->import_frame_values(frame_id, prepared_atom_bonded_num_counts);
+    ring_counter->import_frame_values(frame_id, prepared_ring_counts);
 }
 
-inline Molecule* System::get_molecule_by_id(const int& mol_id) {
-    // Use id_atom_map to find the atom by its id. Return nullptr if not found.
-    auto it = id_mol_map.find(mol_id);
-    if (it != id_mol_map.end()) {
-        return it->second;
-    }
-    else {
-        return nullptr;
-    }
+void System::process_counters() {
+    prepare_counters();
+    std::lock_guard<std::mutex> lock(species_counter_mutex);
+    commit_counters();
 }
 
 void System::compute_ring_counts() {
-    // Initialize ring counts for sizes 3 to MAX_RING_SIZE
-    // MAX_RING_SIZE in defines.h / defines.cpp
     for (int i = MIN_RING_SIZE; i <= MAX_RING_SIZE; i++) {
         ring_counts[i] = 0;
     }
 
-    std::unordered_set<Atom*> visited;
-    std::unordered_set<std::unordered_set<Atom*>*> current_rings;
-    std::vector<Atom*> current_path;
+    struct FoundRing {
+        std::uint64_t mask = 0;
+        int len = 0;
+        int verts[16];
+    };
 
-    // Simple ring detection algorithm.
-    for (auto& molecule : molecules) {
-        visited.clear();
-        current_rings.clear();
-        current_path.clear();
+    auto is_sorted_subset = [](const int* sub, int sub_len, const int* sup, int sup_len) -> bool {
+        int i = 0, j = 0;
+        while (i < sub_len && j < sup_len) {
+            if (sub[i] == sup[j]) { ++i; ++j; }
+            else if (sub[i] > sup[j]) { ++j; }
+            else { return false; }
+        }
+        return i == sub_len;
+    };
 
-        // At least 3 atoms to form rings.
-        if (molecule->mol_atoms.size() < 3) continue;
+    const std::size_t n_total = atoms.size();
+    std::vector<int> atom_to_local(n_total, -1);
+    std::vector<SmallVec<int, 8>> full_adj;
+    std::vector<int> deg;
+    std::vector<uint8_t> alive;
+    std::vector<int> peel_q;
+    std::vector<int> local_to_core;
+    std::vector<Atom*> core_atoms;
+    std::vector<SmallVec<int, 8>> core_adj;
+    std::vector<uint8_t> in_path;
+    std::vector<uint8_t> adj_to_start;
+    std::vector<FoundRing> found_rings;
+    std::vector<FoundRing> kept_rings;
+    std::vector<std::vector<int>> rings_by_v0;
 
-        // Search from every atom is mandatory for polycyclics like Naphthalene.
-        // Actually this is not very time-consuming.
-        for (auto& start_atom : molecule->mol_atoms) {
-            find_rings_from_atom(start_atom, start_atom, 0, visited, current_rings, current_path);
+    for (Molecule* molecule : molecules) {
+        const int m = static_cast<int>(molecule->mol_atoms.size());
+        if (m < MIN_RING_SIZE) continue;
+
+        // Quick Euler check: a connected component with |E| < |V| is a tree (0 rings!)
+        if (static_cast<int>(molecule->mol_bonds.size()) < m) continue;
+
+        // Assign local indices 0..m-1
+        for (int i = 0; i < m; ++i) {
+            atom_to_local[molecule->mol_atoms[i]->index] = i;
         }
 
-        // Set ring-size property for all atoms in rings.  An atom in fused
-        // rings keeps the smallest ring size containing it.
-        for (auto& ring : current_rings) {
-            const int ring_size = static_cast<int>(ring->size());
-            ring_counts[ring_size]++;
-            for (auto& atom : *ring) {
-                atom->on_ring = true;
-                if (atom->ringsize == 0 || ring_size < atom->ringsize) atom->ringsize = ring_size;
+        full_adj.resize(m);
+        deg.resize(m);
+        alive.assign(m, 1);
+        peel_q.clear();
+
+        for (int i = 0; i < m; ++i) {
+            full_adj[i].clear();
+            Atom* a = molecule->mol_atoms[i];
+            for (Atom* nb : a->bonded_atoms) {
+                full_adj[i].push_back(atom_to_local[nb->index]);
             }
-            delete ring;  // Only count matters.
+            deg[i] = static_cast<int>(full_adj[i].size());
+            if (deg[i] < 2) {
+                alive[i] = 0;
+                peel_q.push_back(i);
+            }
         }
-    }
 
-    visited.clear();
-    current_rings.clear();
-    current_path.clear();
-}
-
-/**
- * @brief Computes the number of rings of different sizes in the system using DFS-based ring detection.
- *        Updates the ring_counts member variable.
- */
-void System::find_rings_from_atom(Atom* current, Atom* start, int depth, std::unordered_set<Atom*>& visited,
-    std::unordered_set<std::unordered_set<Atom*>*>& current_rings,
-    std::vector<Atom*>& current_path) {
-    // Move forward
-    // Add current atom to path
-    // depth start from 0 and RING_SIZE start from 1.
-    current_path.push_back(current);
-    visited.insert(current);
-    std::unordered_set<std::unordered_set<Atom*>*> to_erase;
-    std::unordered_set<Atom*>* this_ring;
-
-    for (Atom* bonded_atom : current->bonded_atoms) {
-        // If ring closed and size = MIN - MAX
-        if (bonded_atom == start && depth >= MIN_RING_SIZE - 1 && depth <= MAX_RING_SIZE - 1) {
-            this_ring = new std::unordered_set<Atom*>();  // Initialize the pointer
-            for (Atom* atom : current_path) {
-                this_ring->insert(atom);
-            }
-
-            // Determine how to handle this new ring.
-            bool to_insert = true;
-            if (current_rings.size() > 0) {
-                for (auto& other_ring : current_rings) {
-                    bool is_subset_of_other = true;
-                    bool is_subset_of_this = true;
-
-                    // When this ring has an unique atom, this ring is not a subset of the other one.
-                    for (auto& this_atom : *this_ring) {
-                        if (other_ring->find(this_atom) == other_ring->end()) {
-                            is_subset_of_other = false;
-                            break;
-                        }
+        // 2-core peeling: iteratively remove degree < 2 vertices
+        std::size_t qh = 0;
+        while (qh < peel_q.size()) {
+            const int u = peel_q[qh++];
+            for (int v : full_adj[u]) {
+                if (alive[v]) {
+                    if (--deg[v] < 2) {
+                        alive[v] = 0;
+                        peel_q.push_back(v);
                     }
-
-                    // Vice versa
-                    for (auto& other_atom : *other_ring) {
-                        if (this_ring->find(other_atom) == this_ring->end()) {
-                            is_subset_of_this = false;
-                            break;
-                        }
-                    }
-
-                    // If ring is a proper subset of another, we drop the bigger one.
-                    if (is_subset_of_other && !is_subset_of_this) {  // The other contains this one
-                        to_erase.insert(other_ring);
-                        // Don't change to_insert here
-                    }
-                    else if (is_subset_of_this && !is_subset_of_other) {  // This one contains the other
-                        to_insert = false;
-                        break;                                             // No need to check other rings
-                    }
-                    else if (is_subset_of_this && is_subset_of_other) {  // They are the same
-                        to_insert = false;
-                        break;  // No need to check other rings
-                    }
-                    // else: None of them is subset, may have intersection, but that is what we want.
-                    // to_insert stays true
                 }
             }
+        }
 
-            for (auto& erase_ring : to_erase) {
-                current_rings.erase(erase_ring);
-                delete erase_ring;
-            }
-            to_erase.clear();
-
-            if (to_insert) {
-                current_rings.insert(this_ring);
-            }
-            else {
-                // Free memory if we're not inserting this ring
-                delete this_ring;
+        // Compact 2-core vertices
+        local_to_core.assign(m, -1);
+        core_atoms.clear();
+        for (int i = 0; i < m; ++i) {
+            if (alive[i]) {
+                local_to_core[i] = static_cast<int>(core_atoms.size());
+                core_atoms.push_back(molecule->mol_atoms[i]);
             }
         }
-        else if (visited.find(bonded_atom) == visited.end() && depth < MAX_RING_SIZE - 1) {
-            // recursive, if not visited
-            find_rings_from_atom(bonded_atom, start, depth + 1, visited, current_rings, current_path);
+
+        const int cn = static_cast<int>(core_atoms.size());
+        if (cn < MIN_RING_SIZE) continue;
+
+        core_adj.resize(cn);
+        for (int i = 0; i < m; ++i) {
+            const int cu = local_to_core[i];
+            if (cu < 0) continue;
+            core_adj[cu].clear();
+            for (int v : full_adj[i]) {
+                const int cv = local_to_core[v];
+                if (cv >= 0) core_adj[cu].push_back(cv);
+            }
+        }
+
+        found_rings.clear();
+        in_path.assign(cn, 0);
+        adj_to_start.assign(cn, 0);
+        int path[16];
+
+        const int min_d = MIN_RING_SIZE - 1;
+        const int max_d = MAX_RING_SIZE - 1;
+
+        for (int s = 0; s < cn; ++s) {
+            // Mark neighbors of s with index > s
+            int high_deg = 0;
+            for (int nb : core_adj[s]) {
+                if (nb > s) {
+                    adj_to_start[nb] = 1;
+                    ++high_deg;
+                }
+            }
+            if (high_deg >= 2) {
+                path[0] = s;
+                in_path[s] = 1;
+
+                // Iterative DFS or lightweight recursive lambda
+                auto dfs = [&](auto&& self, int u, int depth) -> void {
+                    if (depth >= min_d && adj_to_start[u]) {
+                        if (path[1] < u) {
+                            FoundRing r;
+                            r.len = depth + 1;
+                            std::uint64_t mask = 0;
+                            for (int k = 0; k <= depth; ++k) {
+                                const int v = path[k];
+                                r.verts[k] = v;
+                                mask |= (1ULL << (v & 63));
+                            }
+                            r.mask = mask;
+                            // Insertion sort small array (len <= 8)
+                            for (int a = 1; a < r.len; ++a) {
+                                const int key = r.verts[a];
+                                int b = a - 1;
+                                while (b >= 0 && r.verts[b] > key) {
+                                    r.verts[b + 1] = r.verts[b];
+                                    --b;
+                                }
+                                r.verts[b + 1] = key;
+                            }
+                            found_rings.push_back(r);
+                        }
+                        // Any longer cycle extending path[0..depth] is a strict superset of
+                        // this cycle and will always be eliminated by minimal-ring filtering.
+                        return;
+                    }
+                    if (depth >= max_d) return;
+
+                    for (int nb : core_adj[u]) {
+                        if (nb > s && !in_path[nb]) {
+                            in_path[nb] = 1;
+                            path[depth + 1] = nb;
+                            self(self, nb, depth + 1);
+                            in_path[nb] = 0;
+                        }
+                    }
+                };
+
+                for (int nb : core_adj[s]) {
+                    if (nb > s) {
+                        in_path[nb] = 1;
+                        path[1] = nb;
+                        dfs(dfs, nb, 1);
+                        in_path[nb] = 0;
+                    }
+                }
+                in_path[s] = 0;
+            }
+            for (int nb : core_adj[s]) {
+                if (nb > s) adj_to_start[nb] = 0;
+            }
+        }
+
+        if (found_rings.empty()) continue;
+
+        // Sort by ring size ascending so smaller rings are accepted first
+        std::sort(found_rings.begin(), found_rings.end(),
+            [](const FoundRing& a, const FoundRing& b) { return a.len < b.len; });
+
+        kept_rings.clear();
+        rings_by_v0.resize(cn);
+        for (int i = 0; i < cn; ++i) rings_by_v0[i].clear();
+
+        for (const auto& cand : found_rings) {
+            bool dominated = false;
+            for (int k = 0; k < cand.len && !dominated; ++k) {
+                const int v = cand.verts[k];
+                for (int ridx : rings_by_v0[v]) {
+                    const auto& kept = kept_rings[ridx];
+                    if ((kept.mask & cand.mask) != kept.mask) continue;
+                    if (is_sorted_subset(kept.verts, kept.len, cand.verts, cand.len)) {
+                        dominated = true;
+                        break;
+                    }
+                }
+            }
+            if (!dominated) {
+                const int ridx = static_cast<int>(kept_rings.size());
+                kept_rings.push_back(cand);
+                rings_by_v0[cand.verts[0]].push_back(ridx);
+            }
+        }
+
+        for (const auto& ring : kept_rings) {
+            ring_counts[ring.len]++;
+            for (int k = 0; k < ring.len; ++k) {
+                Atom* atom = core_atoms[ring.verts[k]];
+                atom->on_ring = true;
+                if (atom->ringsize == 0 || ring.len < atom->ringsize) {
+                    atom->ringsize = ring.len;
+                }
+            }
         }
     }
-
-    // Backtrack: remove current atom from path and visited set
-    current_path.pop_back();
-    visited.erase(current);
 }

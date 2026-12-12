@@ -1,6 +1,7 @@
 #pragma once
-#include <fmt/core.h>
+#include <fmt/format.h>
 #include <cstdint>
+#include <cstdio>
 #include <fstream>
 #include <map>
 #include <string>
@@ -39,42 +40,41 @@ public:
             return;
 
         FILE* fp = create_file(basename);
+        if (fp == nullptr) return;
+
+        fmt::memory_buffer buf;
+        buf.reserve(65536);
 
         // Write header
-        fmt::print(fp, "frame,");
+        fmt::format_to(std::back_inserter(buf), "frame");
 
-        bool first = true;
-        for (const auto& pair : entry_frame_values) {
-            if (!first)
-                fmt::print(fp, ",");
-            fmt::print(fp, "{}", pair.first);
-            first = false;
-        }
-        fmt::print(fp, "\n");
-
-        // Find max frame count
+        std::vector<const std::vector<T>*> cols;
+        cols.reserve(entry_frame_values.size());
         size_t max_frames = 0;
         for (const auto& pair : entry_frame_values) {
+            fmt::format_to(std::back_inserter(buf), ",{}", pair.first);
+            cols.push_back(&pair.second);
             if (pair.second.size() > max_frames)
                 max_frames = pair.second.size();
         }
+        buf.push_back('\n');
 
         // Write each frame
         for (size_t i = 0; i < max_frames; ++i) {
-            fmt::print(fp, "{},", i + 1); // Frame number starts from 1
-
-            first = true;
-            for (const auto& pair : entry_frame_values) {
-                if (!first)
-                    fmt::print(fp, ",");
-                if (i < pair.second.size())
-                    fmt::print(fp, "{}", pair.second[i]);
+            fmt::format_to(std::back_inserter(buf), "{}", i + 1);
+            for (const auto* col : cols) {
+                if (i < col->size())
+                    fmt::format_to(std::back_inserter(buf), ",{}", (*col)[i]);
                 else
-                    fmt::print(fp, "{}", T());
-                first = false;
+                    fmt::format_to(std::back_inserter(buf), ",{}", T());
             }
-            fmt::print(fp, "\n");
+            buf.push_back('\n');
+            if (buf.size() >= 65536) {
+                std::fwrite(buf.data(), 1, buf.size(), fp);
+                buf.clear();
+            }
         }
+        if (buf.size() > 0) std::fwrite(buf.data(), 1, buf.size(), fp);
 
         fclose(fp);
     }
@@ -84,6 +84,11 @@ struct SpeciesRecord {
     std::uint64_t id = 0;
     std::string formula;
     std::string smiles;  // empty for formula-level fallback
+};
+
+struct SpeciesCountEntry {
+    SpeciesRecord record;
+    int count = 0;
 };
 
 class SpeciesCounter {
@@ -97,6 +102,7 @@ public:
     ~SpeciesCounter() = default;
 
     void import_frame_species(int frame_id, const std::vector<SpeciesRecord>& frame_species);
+    void import_frame_species_counts(int frame_id, const std::vector<SpeciesCountEntry>& frame_counts);
     void analyze_frame_species();
     void save_species_count();
     void save_molecules();

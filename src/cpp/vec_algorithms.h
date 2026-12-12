@@ -1,6 +1,7 @@
 #pragma once
 #include <fmt/core.h>
 
+#include <array>
 #include <cmath>
 #include <iostream>
 #include <unordered_map>
@@ -44,6 +45,13 @@ inline std::vector<float> operator+(const std::vector<float>& lhs, const std::ve
 }
 
 inline std::vector<float> operator*(const std::vector<float>& lhs, const float& rhs) { return vector_scale(lhs, rhs); }
+
+inline float distance_sq(const std::array<float, 3>& a, const std::array<float, 3>& b) {
+    float dx = a[0] - b[0];
+    float dy = a[1] - b[1];
+    float dz = a[2] - b[2];
+    return dx * dx + dy * dy + dz * dz;
+}
 
 inline float distance_sq(const std::vector<float>& vec_a, const std::vector<float>& vec_b) {
     float dist_sq = 0.0f;

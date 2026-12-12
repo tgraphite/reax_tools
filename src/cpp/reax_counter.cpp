@@ -31,6 +31,30 @@ void SpeciesCounter::import_frame_species(int frame_id, const std::vector<Specie
     }
 }
 
+void SpeciesCounter::import_frame_species_counts(int frame_id, const std::vector<SpeciesCountEntry>& frame_counts) {
+    if (frame_id < 1) return;
+    nframes = std::max(nframes, frame_id);
+
+    for (const auto& entry : frame_counts) {
+        const auto& species = entry.record;
+        auto it = records.find(species.id);
+        if (it == records.end()) {
+            records.emplace(species.id, species);
+        } else if (!species.smiles.empty() && !it->second.smiles.empty() &&
+                   species.smiles != it->second.smiles) {
+            fmt::print(stderr,
+                       "Warning: structure ID collision for id={} ({} vs {})\n",
+                       species.id, it->second.smiles, species.smiles);
+        }
+
+        auto& values = counts[species.id];
+        if (values.size() < static_cast<std::size_t>(frame_id)) {
+            values.resize(frame_id, 0);
+        }
+        values[frame_id - 1] += entry.count;
+    }
+}
+
 void SpeciesCounter::analyze_frame_species() {
     for (auto& [id, values] : counts) {
         if (values.size() < static_cast<std::size_t>(nframes)) {
@@ -43,24 +67,36 @@ void SpeciesCounter::save_species_count() {
     FILE* file = create_file("species_count.csv");
     if (file == nullptr) return;
 
-    fmt::print(file, "frame");
+    fmt::memory_buffer buf;
+    buf.reserve(65536);
+
+    std::vector<const std::vector<int>*> count_ptrs;
+    count_ptrs.reserve(records.size());
+
+    fmt::format_to(std::back_inserter(buf), "frame");
     for (const auto& [id, record] : records) {
-        fmt::print(file, ",{}", id);
+        fmt::format_to(std::back_inserter(buf), ",{}", id);
+        auto it = counts.find(id);
+        count_ptrs.push_back(it != counts.end() ? &it->second : nullptr);
     }
-    fmt::print(file, "\n");
+    buf.push_back('\n');
 
     for (int frame = 0; frame < nframes; ++frame) {
-        fmt::print(file, "{}", frame + 1);
-        for (const auto& [id, record] : records) {
-            auto it = counts.find(id);
+        fmt::format_to(std::back_inserter(buf), "{}", frame + 1);
+        for (const auto* vec : count_ptrs) {
             int value = 0;
-            if (it != counts.end() && static_cast<std::size_t>(frame) < it->second.size()) {
-                value = it->second[frame];
+            if (vec != nullptr && static_cast<std::size_t>(frame) < vec->size()) {
+                value = (*vec)[frame];
             }
-            fmt::print(file, ",{}", value);
+            fmt::format_to(std::back_inserter(buf), ",{}", value);
         }
-        fmt::print(file, "\n");
+        buf.push_back('\n');
+        if (buf.size() >= 65536) {
+            std::fwrite(buf.data(), 1, buf.size(), file);
+            buf.clear();
+        }
     }
+    if (buf.size() > 0) std::fwrite(buf.data(), 1, buf.size(), file);
     fclose(file);
 }
 
@@ -68,10 +104,17 @@ void SpeciesCounter::save_molecules() {
     FILE* file = create_file("molecules.csv");
     if (file == nullptr) return;
 
-    fmt::print(file, "id,formula,smiles\n");
+    fmt::memory_buffer buf;
+    buf.reserve(65536);
+    fmt::format_to(std::back_inserter(buf), "id,formula,smiles\n");
     for (const auto& [id, record] : records) {
-        fmt::print(file, "{},{},{}\n", id, csv_escape(record.formula), csv_escape(record.smiles));
+        fmt::format_to(std::back_inserter(buf), "{},{},{}\n", id, csv_escape(record.formula), csv_escape(record.smiles));
+        if (buf.size() >= 65536) {
+            std::fwrite(buf.data(), 1, buf.size(), file);
+            buf.clear();
+        }
     }
+    if (buf.size() > 0) std::fwrite(buf.data(), 1, buf.size(), file);
     fclose(file);
 }
 

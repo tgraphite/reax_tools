@@ -25,3 +25,12 @@ test/gpumd_v4/
 bin/smiles_cli
 bin/smiles_selftest
 bin/cell_test
+debug_frames/
+test/yry/
+test/combustion_high/
+test/combustion_output/
+test/combustion_react_count/
+test/combustion_react_count_gpumd/
+test/energetic_tmp/
+test/gpumd_live/
+test/reax_tools_output/

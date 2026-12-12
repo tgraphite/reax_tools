@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <climits>
 #include <cstdint>
+#include <deque>
 #include <fstream>
 #include <map>
 #include <set>
@@ -23,7 +24,10 @@ struct TrackedMolecule {
     int id = 0;
     int start_frame = 0;
     int end_frame = INT_MAX;
-    std::unordered_set<int> atom_ids;
+    int last_seen_frame = 0;
+    int react_stamp = 0;
+    int prod_stamp = 0;
+    std::vector<int> atom_ids;  // sorted ascending
     std::string formula;
     std::string smiles;          // empty for formula-level fallback
     std::uint64_t structure_id = 0;
@@ -60,9 +64,24 @@ struct ReactionEvent {
 
 class ReactionTracker {
 private:
-    std::unordered_map<int, TrackedMolecule*> atom_to_molecule;
-    std::vector<TrackedMolecule*> all_molecules;
-    std::unordered_set<TrackedMolecule*> active_molecules;
+    // Dense atom_id -> TrackedMolecule* table for fast O(1) lookup when atom IDs are
+    // non-negative and within a reasonable bound; sparse fallback otherwise.
+    static constexpr int kMaxDenseAtomId = 20000000;
+    bool use_dense_atoms = true;
+    std::vector<TrackedMolecule*> dense_atom_to_mol;
+    std::unordered_map<int, TrackedMolecule*> sparse_atom_to_mol;
+
+    // Reusable per-frame scratch buffers
+    std::vector<Molecule*> dense_curr_atom_to_mol;
+    std::unordered_map<int, Molecule*> sparse_curr_atom_to_mol;
+    std::vector<int> dense_processed_stamp;
+    std::vector<int> dense_queued_stamp;
+    int bfs_stamp = 0;
+    int mol_visit_stamp = 0;
+
+    std::deque<TrackedMolecule> all_molecules;
+    std::vector<TrackedMolecule*> active_molecules;
+    std::vector<TrackedMolecule*> current_mol_tracked;
     std::vector<ReactionEvent> events;
 
     int stable_time_frames = 3;
@@ -73,14 +92,43 @@ private:
     int last_processed_frame = 0;
     int transfer_edge_count = 0;
 
+    struct CachedEventPair {
+        int event_id = 0;
+        int frame_id = 0;
+        const TrackedMolecule* reactant = nullptr;
+        const TrackedMolecule* product = nullptr;
+        int overlap = 0;
+    };
+    std::vector<CachedEventPair> cached_pairs;
+    bool pairs_computed = false;
+
+    inline TrackedMolecule* get_prev_tracked(int atom_id) const {
+        if (use_dense_atoms) {
+            if (atom_id >= 0 && static_cast<std::size_t>(atom_id) < dense_atom_to_mol.size()) {
+                return dense_atom_to_mol[atom_id];
+            }
+            return nullptr;
+        }
+        auto it = sparse_atom_to_mol.find(atom_id);
+        return (it != sparse_atom_to_mol.end()) ? it->second : nullptr;
+    }
+
+    inline Molecule* get_curr_mol(int atom_id) const {
+        if (use_dense_atoms) {
+            if (atom_id >= 0 && static_cast<std::size_t>(atom_id) < dense_curr_atom_to_mol.size()) {
+                return dense_curr_atom_to_mol[atom_id];
+            }
+            return nullptr;
+        }
+        auto it = sparse_curr_atom_to_mol.find(atom_id);
+        return (it != sparse_curr_atom_to_mol.end()) ? it->second : nullptr;
+    }
+
     TrackedMolecule* find_or_create_tracked(const Molecule* mol, int frame_id);
     void create_reaction_event(int frame_id,
                                const std::vector<TrackedMolecule*>& reactants,
                                const std::vector<TrackedMolecule*>& products);
-    void detect_reactions_from_changes(
-        int frame_id,
-        const std::unordered_map<int, Molecule*>& current_atom_to_mol,
-        const std::unordered_set<int>& changed_atoms);
+    void detect_reactions_from_changes(int frame_id, const std::vector<int>& changed_atoms);
 
 public:
     ReactionTracker(int stable_frames = 3, float ts = 0.25f, int freq = 10);
@@ -88,6 +136,7 @@ public:
 
     void process_frame(int frame_id, const std::vector<Molecule*>& molecules);
     void finalize(int last_frame);
+    void ensure_event_pairs();
 
     void save_raw_events(const std::string& filepath);
     void save_raw_event_pairs(const std::string& filepath);

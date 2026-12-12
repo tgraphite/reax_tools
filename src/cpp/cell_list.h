@@ -1,27 +1,26 @@
 #pragma once
 
 #include <array>
-#include <unordered_map>
 #include <vector>
 
 #include "cell.h"
 #include "system.h"
 
 class Cell_list {
-  public:
-    std::vector<std::vector<Atom*>> cells;
-    std::unordered_map<Atom*, std::array<double, 3>> frac;
+public:
     Cell cell;
+    float radius = 0.0f;
+    float radius_sq = 0.0f;
+    int cell_nx = 1, cell_ny = 1, cell_nz = 1, cell_nyz = 1;
+    int max_neigh = 10;
 
-    float radius, radius_sq;
-    int cell_nx, cell_ny, cell_nz, cell_nyz;
-    int max_neigh;
+    // Flat CSR layout: atoms in cell c live at [cell_head[c], cell_head[c+1])
+    std::vector<int> cell_head;
+    std::vector<Atom*> cell_atom_ptrs;
+    std::vector<std::array<float, 3>> cell_coords;
 
-    Cell_list(const std::vector<Atom*>& atoms, const float& radius, const Cell& cell, const int& max_neigh);
-    ~Cell_list();
+    Cell_list(const std::vector<Atom*>& atoms, float radius, const Cell& in_cell, int max_neigh);
+    ~Cell_list() = default;
 
-    int get_cell_index(Atom* atom) const;
-    std::vector<int> get_neighbor_cell_indices(Atom* atom) const;
-
-    void search_neighbors(Atom* atom);
+    void search_all_neighbors();
 };

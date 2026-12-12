@@ -16,6 +16,10 @@ struct Cell {
     std::array<bool, 3> periodic{{false, false, false}};
 
     bool valid = false;
+    bool orthogonal = false;
+    double lx = 0.0, ly = 0.0, lz = 0.0;
+    double inv_lx = 0.0, inv_ly = 0.0, inv_lz = 0.0;
+    double half_lx = 0.0, half_ly = 0.0, half_lz = 0.0;
 
     // Rows of H^{-1}: fractional_i = dot(inv[i], cartesian).
     std::array<std::array<double, 3>, 3> inv{{{{0.0, 0.0, 0.0}}, {{0.0, 0.0, 0.0}}, {{0.0, 0.0, 0.0}}}};
@@ -39,6 +43,7 @@ struct Cell {
         double det = dot(a, cross(b, c));
         if (!std::isfinite(det) || std::fabs(det) < 1.0e-12) {
             valid = false;
+            orthogonal = false;
             inv = {{{{0.0, 0.0, 0.0}}, {{0.0, 0.0, 0.0}}, {{0.0, 0.0, 0.0}}}};
             return false;
         }
@@ -49,6 +54,18 @@ struct Cell {
         inv[1] = {ca[0] / det, ca[1] / det, ca[2] / det};
         inv[2] = {ab[0] / det, ab[1] / det, ab[2] / det};
         valid = true;
+        orthogonal = is_restricted_orthogonal() && a[0] > 0.0 && b[1] > 0.0 && c[2] > 0.0;
+        if (orthogonal) {
+            lx = a[0];
+            ly = b[1];
+            lz = c[2];
+            inv_lx = 1.0 / lx;
+            inv_ly = 1.0 / ly;
+            inv_lz = 1.0 / lz;
+            half_lx = 0.5 * lx;
+            half_ly = 0.5 * ly;
+            half_lz = 0.5 * lz;
+        }
         return true;
     }
 
@@ -93,6 +110,17 @@ struct Cell {
         return fractional(arr);
     }
 
+    inline std::array<double, 3> fractional_arr(const std::array<float, 3>& r) const {
+        if (orthogonal) {
+            return {static_cast<double>(r[0]) * inv_lx,
+                    static_cast<double>(r[1]) * inv_ly,
+                    static_cast<double>(r[2]) * inv_lz};
+        }
+        const std::array<double, 3> arr{{static_cast<double>(r[0]), static_cast<double>(r[1]),
+                                          static_cast<double>(r[2])}};
+        return fractional(arr);
+    }
+
     inline std::array<double, 3> cartesian(const std::array<double, 3>& f) const {
         return {a[0] * f[0] + b[0] * f[1] + c[0] * f[2], a[1] * f[0] + b[1] * f[1] + c[1] * f[2],
                 a[2] * f[0] + b[2] * f[1] + c[2] * f[2]};
@@ -100,6 +128,19 @@ struct Cell {
 
     inline std::array<double, 3> wrap_relative(const std::array<double, 3>& r) const {
         if (!valid) return r;
+        if (orthogonal) {
+            double rx = r[0], ry = r[1], rz = r[2];
+            if (periodic[0]) {
+                if (rx < 0.0 || rx >= lx) rx -= lx * std::floor(rx * inv_lx);
+            }
+            if (periodic[1]) {
+                if (ry < 0.0 || ry >= ly) ry -= ly * std::floor(ry * inv_ly);
+            }
+            if (periodic[2]) {
+                if (rz < 0.0 || rz >= lz) rz -= lz * std::floor(rz * inv_lz);
+            }
+            return {rx, ry, rz};
+        }
         std::array<double, 3> f = fractional(r);
         for (int i = 0; i < 3; ++i) {
             if (periodic[i]) f[i] -= std::floor(f[i]);
@@ -109,6 +150,25 @@ struct Cell {
 
     inline std::array<double, 3> minimum_image(const std::array<double, 3>& delta) const {
         if (!valid) return delta;
+        if (orthogonal) {
+            double dx = delta[0], dy = delta[1], dz = delta[2];
+            if (periodic[0]) {
+                if (dx > half_lx) dx -= lx;
+                else if (dx < -half_lx) dx += lx;
+                if (std::fabs(dx) > half_lx) dx -= lx * std::round(dx * inv_lx);
+            }
+            if (periodic[1]) {
+                if (dy > half_ly) dy -= ly;
+                else if (dy < -half_ly) dy += ly;
+                if (std::fabs(dy) > half_ly) dy -= ly * std::round(dy * inv_ly);
+            }
+            if (periodic[2]) {
+                if (dz > half_lz) dz -= lz;
+                else if (dz < -half_lz) dz += lz;
+                if (std::fabs(dz) > half_lz) dz -= lz * std::round(dz * inv_lz);
+            }
+            return {dx, dy, dz};
+        }
         std::array<double, 3> f = fractional(delta);
         for (int i = 0; i < 3; ++i) {
             if (periodic[i]) f[i] -= std::round(f[i]);
@@ -120,6 +180,35 @@ struct Cell {
         std::array<double, 3> d{{r1[0] - r2[0], r1[1] - r2[1], r1[2] - r2[2]}};
         if (valid && any_periodic()) d = minimum_image(d);
         return dot(d, d);
+    }
+
+    inline float distance_sq(const std::array<float, 3>& r1, const std::array<float, 3>& r2) const {
+        if (orthogonal) {
+            double dx = static_cast<double>(r1[0]) - static_cast<double>(r2[0]);
+            double dy = static_cast<double>(r1[1]) - static_cast<double>(r2[1]);
+            double dz = static_cast<double>(r1[2]) - static_cast<double>(r2[2]);
+            if (periodic[0]) {
+                if (dx > half_lx) dx -= lx;
+                else if (dx < -half_lx) dx += lx;
+                if (std::fabs(dx) > half_lx) dx -= lx * std::round(dx * inv_lx);
+            }
+            if (periodic[1]) {
+                if (dy > half_ly) dy -= ly;
+                else if (dy < -half_ly) dy += ly;
+                if (std::fabs(dy) > half_ly) dy -= ly * std::round(dy * inv_ly);
+            }
+            if (periodic[2]) {
+                if (dz > half_lz) dz -= lz;
+                else if (dz < -half_lz) dz += lz;
+                if (std::fabs(dz) > half_lz) dz -= lz * std::round(dz * inv_lz);
+            }
+            return static_cast<float>(dx * dx + dy * dy + dz * dz);
+        }
+        std::array<double, 3> a1{{static_cast<double>(r1[0]), static_cast<double>(r1[1]),
+                                  static_cast<double>(r1[2])}};
+        std::array<double, 3> a2{{static_cast<double>(r2[0]), static_cast<double>(r2[1]),
+                                  static_cast<double>(r2[2])}};
+        return static_cast<float>(distance_sq(a1, a2));
     }
 
     inline double distance_sq(const std::vector<float>& r1, const std::vector<float>& r2) const {
