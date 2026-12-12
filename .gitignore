@@ -34,3 +34,4 @@ test/combustion_react_count_gpumd/
 test/energetic_tmp/
 test/gpumd_live/
 test/reax_tools_output/
+test/perf_v24_history.md

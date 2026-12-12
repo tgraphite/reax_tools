@@ -520,7 +520,7 @@ HGraphKey make_graph_key(const HGraph& graph) {
         return graph.charge[a] < graph.charge[b];
     });
 
-    int inv[64];
+    int inv[kMaxSmilesAtoms];
     for (int i = 0; i < n; ++i) inv[perm[i]] = i;
 
     HGraphKey key;
@@ -537,7 +537,7 @@ HGraphKey make_graph_key(const HGraph& graph) {
     };
     mix(static_cast<std::uint64_t>(n));
 
-    int nb_buf[64];
+    int nb_buf[kMaxSmilesAtoms];
     for (int i = 0; i < n; ++i) {
         const int old = perm[i];
         key.element[i] = graph.element[old];
@@ -621,8 +621,8 @@ Result canonical_smiles(const std::vector<Atom>& atoms,
         return result;
     }
 
-    // Thread-local exact graph cache for 3..64 heavy-atom molecules
-    const bool use_cache = (graph.n >= 3 && graph.n <= 64);
+    // Thread-local exact graph cache for 3..200 heavy-atom molecules
+    const bool use_cache = (graph.n >= 3 && graph.n <= static_cast<int>(kMaxSmilesAtoms));
     thread_local std::unordered_map<HGraphKey, std::string, HGraphKeyHash> smiles_cache;
     HGraphKey cache_key;
     if (use_cache) {

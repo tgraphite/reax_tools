@@ -2,9 +2,7 @@
 
 #include <climits>
 #include <cstdio>
-#include <map>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #include "argparser.h"
@@ -37,7 +35,7 @@ inline int sorted_overlap(const std::vector<int>& a, const std::vector<int>& b) 
 }
 
 inline void flush_buf(FILE* fp, fmt::memory_buffer& buf) {
-    if (buf.size() > 0) {
+    if (fp != nullptr && buf.size() > 0) {
         std::fwrite(buf.data(), 1, buf.size(), fp);
         buf.clear();
     }
@@ -68,13 +66,6 @@ std::string join_smiles(const std::vector<TrackedMolecule*>& molecules) {
     return out;
 }
 
-struct PairU64Hash {
-    std::size_t operator()(const std::pair<std::uint64_t, std::uint64_t>& p) const noexcept {
-        std::uint64_t h = p.first ^ (p.second + 0x9e3779b97f4a7c15ULL + (p.first << 6) + (p.first >> 2));
-        return static_cast<std::size_t>(h);
-    }
-};
-
 }  // namespace
 
 int TrackedMolecule::next_id = 0;
@@ -88,51 +79,22 @@ TrackedMolecule::TrackedMolecule(int frame, const Molecule* mol)
       smiles(mol->smiles),
       structure_id(mol->structure_id) {}
 
+void TrackedMolecule::reset(int frame, const Molecule* mol) {
+    id = next_id++;
+    start_frame = frame;
+    end_frame = INT_MAX;
+    last_seen_frame = 0;
+    react_stamp = 0;
+    prod_stamp = 0;
+    atom_ids = mol->atom_ids;
+    formula = mol->formula;
+    smiles = mol->smiles;
+    structure_id = mol->structure_id;
+}
+
 std::string TrackedMolecule::to_string() const {
     return fmt::format("{}(id={},frames={}-{})", formula, id, start_frame,
                        is_active() ? "inf" : std::to_string(end_frame));
-}
-
-ReactionEvent::ReactionEvent(int eid, int fid, float time)
-    : event_id(eid), frame_id(fid), time_fs(time) {}
-
-std::string ReactionEvent::get_reactants_string() const {
-    std::string result;
-    for (std::size_t i = 0; i < reactants.size(); ++i) {
-        if (i > 0) result += "+";
-        result += reactants[i]->formula;
-    }
-    return result;
-}
-
-std::string ReactionEvent::get_products_string() const {
-    std::string result;
-    for (std::size_t i = 0; i < products.size(); ++i) {
-        if (i > 0) result += "+";
-        result += products[i]->formula;
-    }
-    return result;
-}
-
-bool ReactionEvent::check_atom_conservation() const {
-    std::size_t n_r = 0, n_p = 0;
-    for (const auto* mol : reactants) n_r += mol->atom_ids.size();
-    for (const auto* mol : products) n_p += mol->atom_ids.size();
-    if (n_r != n_p) return false;
-
-    std::vector<int> r_atoms;
-    std::vector<int> p_atoms;
-    r_atoms.reserve(n_r);
-    p_atoms.reserve(n_p);
-    for (const auto* mol : reactants) {
-        r_atoms.insert(r_atoms.end(), mol->atom_ids.begin(), mol->atom_ids.end());
-    }
-    for (const auto* mol : products) {
-        p_atoms.insert(p_atoms.end(), mol->atom_ids.begin(), mol->atom_ids.end());
-    }
-    std::sort(r_atoms.begin(), r_atoms.end());
-    std::sort(p_atoms.begin(), p_atoms.end());
-    return r_atoms == p_atoms;
 }
 
 ReactionTracker::ReactionTracker(int stable_frames, float ts, int freq)
@@ -140,22 +102,78 @@ ReactionTracker::ReactionTracker(int stable_frames, float ts, int freq)
       timestep_fs(ts),
       sampling_frequency(freq),
       next_event_id(0),
-      last_processed_frame(0) {}
+      last_processed_frame(0) {
+    events_buf.reserve(65536);
+    pairs_buf.reserve(65536);
+    transfer_records.reserve(4096);
+}
 
 ReactionTracker::~ReactionTracker() {
-    all_molecules.clear();
+    close_streams();
+    for (auto* tm : active_molecules) delete tm;
+    active_molecules.clear();
+    for (auto* tm : free_pool) delete tm;
+    free_pool.clear();
+}
+
+void ReactionTracker::ensure_streams_open() {
+    if (streams_opened) return;
+    streams_opened = true;
+    events_fp = create_file("reaction_events.csv");
+    if (events_fp != nullptr) {
+        fmt::format_to(std::back_inserter(events_buf),
+                       "event_id,frame,n_reactants,n_products,reactant_ids,product_ids,"
+                       "reactant_formulas,product_formulas,reactant_smiles,product_smiles\n");
+    }
+    pairs_fp = create_file("reaction_event_pairs.csv");
+    if (pairs_fp != nullptr) {
+        fmt::format_to(std::back_inserter(pairs_buf),
+                       "event_id,frame,source_id,target_id,source_formula,target_formula,"
+                       "source_smiles,target_smiles,tracked_source_id,tracked_target_id,atom_overlap\n");
+    }
+}
+
+void ReactionTracker::close_streams() {
+    if (streams_closed) return;
+    streams_closed = true;
+    if (events_fp != nullptr) {
+        flush_buf(events_fp, events_buf);
+        fclose(events_fp);
+        events_fp = nullptr;
+    }
+    if (pairs_fp != nullptr) {
+        flush_buf(pairs_fp, pairs_buf);
+        fclose(pairs_fp);
+        pairs_fp = nullptr;
+    }
+}
+
+TrackedMolecule* ReactionTracker::alloc_tracked(int frame_id, const Molecule* mol) {
+    ++total_molecules_created;
+    if (!free_pool.empty()) {
+        TrackedMolecule* tm = free_pool.back();
+        free_pool.pop_back();
+        tm->reset(frame_id, mol);
+        return tm;
+    }
+    return new TrackedMolecule(frame_id, mol);
+}
+
+void ReactionTracker::recycle_tracked(TrackedMolecule* tm) {
+    if (tm == nullptr) return;
+    if (free_pool.size() < 65536) {
+        free_pool.push_back(tm);
+    } else {
+        delete tm;
+    }
 }
 
 TrackedMolecule* ReactionTracker::find_or_create_tracked(const Molecule* mol, int frame_id) {
-    // 1. Already resolved for this frame?
     if (mol->id >= 1 && static_cast<std::size_t>(mol->id) <= current_mol_tracked.size()) {
         TrackedMolecule* cached = current_mol_tracked[mol->id - 1];
         if (cached != nullptr) return cached;
     }
 
-    // 2. O(1) lookup against previous frame's active molecules via the first atom_id.
-    //    Active molecules from the previous frame partition all atoms, so any active
-    //    molecule with the same atom_ids MUST be the one owning atom_ids[0].
     if (!mol->atom_ids.empty()) {
         TrackedMolecule* prev = get_prev_tracked(mol->atom_ids[0]);
         if (prev != nullptr &&
@@ -168,27 +186,146 @@ TrackedMolecule* ReactionTracker::find_or_create_tracked(const Molecule* mol, in
         }
     }
 
-    // 3. Create new TrackedMolecule
-    all_molecules.emplace_back(frame_id, mol);
-    TrackedMolecule* tracked = &all_molecules.back();
+    TrackedMolecule* tracked = alloc_tracked(frame_id, mol);
     if (mol->id >= 1 && static_cast<std::size_t>(mol->id) <= current_mol_tracked.size()) {
         current_mol_tracked[mol->id - 1] = tracked;
     }
     return tracked;
 }
 
+bool ReactionTracker::check_atom_conservation(const std::vector<TrackedMolecule*>& reactants,
+                                              const std::vector<TrackedMolecule*>& products) {
+    std::size_t n_r = 0, n_p = 0;
+    for (const auto* mol : reactants) n_r += mol->atom_ids.size();
+    for (const auto* mol : products) n_p += mol->atom_ids.size();
+    if (n_r != n_p) return false;
+
+    r_atoms_scratch.clear();
+    p_atoms_scratch.clear();
+    r_atoms_scratch.reserve(n_r);
+    p_atoms_scratch.reserve(n_p);
+    for (const auto* mol : reactants) {
+        r_atoms_scratch.insert(r_atoms_scratch.end(), mol->atom_ids.begin(), mol->atom_ids.end());
+    }
+    for (const auto* mol : products) {
+        p_atoms_scratch.insert(p_atoms_scratch.end(), mol->atom_ids.begin(), mol->atom_ids.end());
+    }
+    std::sort(r_atoms_scratch.begin(), r_atoms_scratch.end());
+    std::sort(p_atoms_scratch.begin(), p_atoms_scratch.end());
+    return r_atoms_scratch == p_atoms_scratch;
+}
+
+void ReactionTracker::emit_event_pair(int event_id, int frame_id,
+                                      const TrackedMolecule* reactant,
+                                      const TrackedMolecule* product,
+                                      int overlap) {
+    if (pairs_fp != nullptr) {
+        fmt::format_to(std::back_inserter(pairs_buf), "{},{},{},{},{},{},{},{},{},{},{}\n",
+                       event_id,
+                       frame_id,
+                       reactant->structure_id,
+                       product->structure_id,
+                       csv_escape(reactant->formula),
+                       csv_escape(product->formula),
+                       csv_escape(reactant->smiles),
+                       csv_escape(product->smiles),
+                       reactant->id,
+                       product->id,
+                       overlap);
+        if (pairs_buf.size() >= 65536) flush_buf(pairs_fp, pairs_buf);
+    }
+    ++pair_count;
+
+    auto key = std::make_pair(reactant->structure_id, product->structure_id);
+    auto& record = transfer_records[key];
+    if (record.count == 0) {
+        record.source_id = reactant->structure_id;
+        record.target_id = product->structure_id;
+        record.source_formula = reactant->formula;
+        record.target_formula = product->formula;
+        record.source_smiles = reactant->smiles;
+        record.target_smiles = product->smiles;
+    }
+    record.count += 1;
+    record.atom_transfer += overlap;
+}
+
 void ReactionTracker::create_reaction_event(
     int frame_id,
     const std::vector<TrackedMolecule*>& reactants,
     const std::vector<TrackedMolecule*>& products) {
-    float time = frame_id * timestep_fs * sampling_frequency;
-    ReactionEvent event(next_event_id++, frame_id, time);
-    event.reactants = reactants;
-    event.products = products;
-    if (!event.check_atom_conservation()) {
-        fmt::print("Warning: Reaction event {} does not conserve atoms!\n", event.event_id);
+    ensure_streams_open();
+    const int event_id = next_event_id++;
+    if (!check_atom_conservation(reactants, products)) {
+        fmt::print("Warning: Reaction event {} does not conserve atoms!\n", event_id);
     }
-    events.push_back(std::move(event));
+
+    if (events_fp != nullptr) {
+        fmt::format_to(std::back_inserter(events_buf), "{},{},{},{},",
+                       event_id, frame_id, reactants.size(), products.size());
+        append_ids(events_buf, reactants);
+        events_buf.push_back(',');
+        append_ids(events_buf, products);
+        fmt::format_to(std::back_inserter(events_buf), ",{},{},{},{}\n",
+                       csv_escape(join_formulas(reactants)),
+                       csv_escape(join_formulas(products)),
+                       csv_escape(join_smiles(reactants)),
+                       csv_escape(join_smiles(products)));
+        if (events_buf.size() >= 65536) flush_buf(events_fp, events_buf);
+    }
+
+    const std::size_t nr = reactants.size();
+    const std::size_t np = products.size();
+    if (nr * np <= 16 || !use_dense_atoms) {
+        for (const auto* reactant : reactants) {
+            for (const auto* product : products) {
+                const int overlap = sorted_overlap(reactant->atom_ids, product->atom_ids);
+                if (overlap > 0) {
+                    emit_event_pair(event_id, frame_id, reactant, product, overlap);
+                }
+            }
+        }
+    } else {
+        int max_id = 0;
+        for (const auto* p : products) {
+            if (!p->atom_ids.empty() && p->atom_ids.back() > max_id) max_id = p->atom_ids.back();
+        }
+        if (static_cast<std::size_t>(max_id + 1) > atom_to_prod_idx_scratch.size()) {
+            atom_to_prod_idx_scratch.resize(static_cast<std::size_t>(max_id) + 1, -1);
+        }
+        for (std::size_t pi = 0; pi < np; ++pi) {
+            for (int aid : products[pi]->atom_ids) {
+                atom_to_prod_idx_scratch[aid] = static_cast<int>(pi);
+            }
+        }
+
+        if (prod_overlap_scratch.size() < np) prod_overlap_scratch.assign(np, 0);
+        for (const auto* reactant : reactants) {
+            touched_prods_scratch.clear();
+            for (int aid : reactant->atom_ids) {
+                if (aid >= 0 && aid <= max_id) {
+                    const int pi = atom_to_prod_idx_scratch[aid];
+                    if (pi >= 0) {
+                        if (prod_overlap_scratch[pi] == 0) touched_prods_scratch.push_back(pi);
+                        prod_overlap_scratch[pi]++;
+                    }
+                }
+            }
+            if (touched_prods_scratch.size() > 1) {
+                std::sort(touched_prods_scratch.begin(), touched_prods_scratch.end());
+            }
+            for (int pi : touched_prods_scratch) {
+                emit_event_pair(event_id, frame_id, reactant, products[pi], prod_overlap_scratch[pi]);
+                prod_overlap_scratch[pi] = 0;
+            }
+        }
+
+        for (std::size_t pi = 0; pi < np; ++pi) {
+            for (int aid : products[pi]->atom_ids) {
+                atom_to_prod_idx_scratch[aid] = -1;
+            }
+        }
+    }
 }
 
 void ReactionTracker::detect_reactions_from_changes(int frame_id, const std::vector<int>& changed_atoms) {
@@ -259,12 +396,6 @@ void ReactionTracker::detect_reactions_from_changes(int frame_id, const std::vec
 
         if (!reactants.empty() && !products.empty()) {
             for (auto* r : reactants) {
-                for (auto* p : products) {
-                    r->successors.push_back(p);
-                    p->predecessors.push_back(r);
-                }
-            }
-            for (auto* r : reactants) {
                 if (r->is_active()) r->end_frame = frame_id;
             }
             create_reaction_event(frame_id, reactants, products);
@@ -275,14 +406,12 @@ void ReactionTracker::detect_reactions_from_changes(int frame_id, const std::vec
 void ReactionTracker::process_frame(int frame_id, const std::vector<Molecule*>& molecules) {
     if (!FLAG_TRACK_REACTIONS) return;
 
-    // Check atom_id range for dense indexing
     int max_atom_id = 0;
     if (use_dense_atoms) {
         for (const Molecule* mol : molecules) {
             if (!mol->atom_ids.empty()) {
                 if (mol->atom_ids.front() < 0 || mol->atom_ids.back() > kMaxDenseAtomId) {
                     use_dense_atoms = false;
-                    // Migrate existing dense_atom_to_mol to sparse_atom_to_mol
                     sparse_atom_to_mol.clear();
                     for (std::size_t i = 0; i < dense_atom_to_mol.size(); ++i) {
                         if (dense_atom_to_mol[i] != nullptr) {
@@ -332,7 +461,6 @@ void ReactionTracker::process_frame(int frame_id, const std::vector<Molecule*>& 
                 for (int atom_id : mol->atom_ids) sparse_atom_to_mol[atom_id] = tracked;
             }
         }
-        // Clear current atom_to_mol entries written this frame
         if (use_dense_atoms) {
             for (const Molecule* mol : molecules) {
                 for (int atom_id : mol->atom_ids) dense_curr_atom_to_mol[atom_id] = nullptr;
@@ -357,7 +485,6 @@ void ReactionTracker::process_frame(int frame_id, const std::vector<Molecule*>& 
         detect_reactions_from_changes(frame_id, changed_atoms);
     }
 
-    // Resolve all current molecules (O(1) each) BEFORE overwriting atom_to_molecule
     std::vector<TrackedMolecule*> next_active;
     next_active.reserve(molecules.size());
     for (Molecule* mol : molecules) {
@@ -368,13 +495,13 @@ void ReactionTracker::process_frame(int frame_id, const std::vector<Molecule*>& 
         }
     }
 
-    // Mark disappeared active molecules as ended, and clear their old atom_to_molecule slots
+    // Recycle disappeared active molecules immediately (O(N) constant memory across frames!)
     for (auto* tracked : active_molecules) {
         if (tracked->last_seen_frame != frame_id) {
-            if (tracked->is_active()) tracked->end_frame = frame_id;
             if (use_dense_atoms) {
                 for (int atom_id : tracked->atom_ids) dense_atom_to_mol[atom_id] = nullptr;
             }
+            recycle_tracked(tracked);
         }
     }
 
@@ -400,177 +527,32 @@ void ReactionTracker::process_frame(int frame_id, const std::vector<Molecule*>& 
 
 void ReactionTracker::finalize(int last_frame) {
     if (!FLAG_TRACK_REACTIONS) return;
+    ensure_streams_open();
+    close_streams();
     for (auto* mol : active_molecules) {
         if (mol->is_active()) mol->end_frame = last_frame;
     }
 }
 
 void ReactionTracker::save_raw_events(const std::string& filepath) {
-    FILE* fp = create_file(filepath);
-    if (fp == nullptr) return;
-
-    fmt::memory_buffer buf;
-    buf.reserve(65536);
-    fmt::format_to(std::back_inserter(buf),
-                   "event_id,frame,n_reactants,n_products,reactant_ids,product_ids,"
-                   "reactant_formulas,product_formulas,reactant_smiles,product_smiles\n");
-
-    for (const auto& event : events) {
-        fmt::format_to(std::back_inserter(buf), "{},{},{},{},",
-                       event.event_id, event.frame_id,
-                       event.reactants.size(), event.products.size());
-        append_ids(buf, event.reactants);
-        buf.push_back(',');
-        append_ids(buf, event.products);
-        fmt::format_to(std::back_inserter(buf), ",{},{},{},{}\n",
-                       csv_escape(join_formulas(event.reactants)),
-                       csv_escape(join_formulas(event.products)),
-                       csv_escape(join_smiles(event.reactants)),
-                       csv_escape(join_smiles(event.products)));
-        if (buf.size() >= 65536) flush_buf(fp, buf);
-    }
-    flush_buf(fp, buf);
-    fclose(fp);
-    fmt::print("Saved {} raw reaction events to {}\n", events.size(), filepath);
-}
-
-void ReactionTracker::ensure_event_pairs() {
-    if (pairs_computed) return;
-    pairs_computed = true;
-    cached_pairs.clear();
-    cached_pairs.reserve(events.size() * 3);
-
-    // Reusable buffers for linear-time overlap on large multi-molecule events
-    std::vector<int> atom_to_prod_idx;
-    std::vector<int> prod_overlap;
-    std::vector<int> touched_prods;
-
-    for (const auto& event : events) {
-        const std::size_t nr = event.reactants.size();
-        const std::size_t np = event.products.size();
-        if (nr == 0 || np == 0) continue;
-
-        if (nr * np <= 16 || !use_dense_atoms) {
-            for (const auto* reactant : event.reactants) {
-                for (const auto* product : event.products) {
-                    const int overlap = sorted_overlap(reactant->atom_ids, product->atom_ids);
-                    if (overlap > 0) {
-                        cached_pairs.push_back({event.event_id, event.frame_id, reactant, product, overlap});
-                    }
-                }
-            }
-        } else {
-            // O(sum |R| + sum |P|) linear-time overlap via dense atom->product_idx table
-            int max_id = 0;
-            for (const auto* p : event.products) {
-                if (!p->atom_ids.empty() && p->atom_ids.back() > max_id) max_id = p->atom_ids.back();
-            }
-            if (static_cast<std::size_t>(max_id + 1) > atom_to_prod_idx.size()) {
-                atom_to_prod_idx.resize(static_cast<std::size_t>(max_id) + 1, -1);
-            }
-            for (std::size_t pi = 0; pi < np; ++pi) {
-                for (int aid : event.products[pi]->atom_ids) {
-                    atom_to_prod_idx[aid] = static_cast<int>(pi);
-                }
-            }
-
-            if (prod_overlap.size() < np) prod_overlap.assign(np, 0);
-            for (const auto* reactant : event.reactants) {
-                touched_prods.clear();
-                for (int aid : reactant->atom_ids) {
-                    if (aid >= 0 && aid <= max_id) {
-                        const int pi = atom_to_prod_idx[aid];
-                        if (pi >= 0) {
-                            if (prod_overlap[pi] == 0) touched_prods.push_back(pi);
-                            prod_overlap[pi]++;
-                        }
-                    }
-                }
-                if (touched_prods.size() > 1) {
-                    std::sort(touched_prods.begin(), touched_prods.end());
-                }
-                for (int pi : touched_prods) {
-                    cached_pairs.push_back({event.event_id, event.frame_id, reactant, event.products[pi], prod_overlap[pi]});
-                    prod_overlap[pi] = 0;
-                }
-            }
-
-            for (std::size_t pi = 0; pi < np; ++pi) {
-                for (int aid : event.products[pi]->atom_ids) {
-                    atom_to_prod_idx[aid] = -1;
-                }
-            }
-        }
-    }
+    ensure_streams_open();
+    close_streams();
+    fmt::print("Saved {} raw reaction events to {}\n", next_event_id, filepath);
 }
 
 void ReactionTracker::save_raw_event_pairs(const std::string& filepath) {
-    ensure_event_pairs();
-    FILE* fp = create_file(filepath);
-    if (fp == nullptr) return;
-
-    fmt::memory_buffer buf;
-    buf.reserve(65536);
-    fmt::format_to(std::back_inserter(buf),
-                   "event_id,frame,source_id,target_id,source_formula,target_formula,"
-                   "source_smiles,target_smiles,tracked_source_id,tracked_target_id,atom_overlap\n");
-
-    for (const auto& pair : cached_pairs) {
-        fmt::format_to(std::back_inserter(buf), "{},{},{},{},{},{},{},{},{},{},{}\n",
-                       pair.event_id,
-                       pair.frame_id,
-                       pair.reactant->structure_id,
-                       pair.product->structure_id,
-                       csv_escape(pair.reactant->formula),
-                       csv_escape(pair.product->formula),
-                       csv_escape(pair.reactant->smiles),
-                       csv_escape(pair.product->smiles),
-                       pair.reactant->id,
-                       pair.product->id,
-                       pair.overlap);
-        if (buf.size() >= 65536) flush_buf(fp, buf);
-    }
-    flush_buf(fp, buf);
-    fclose(fp);
-    fmt::print("Saved {} raw reaction event atom-overlap pairs to {}\n", cached_pairs.size(), filepath);
+    ensure_streams_open();
+    close_streams();
+    fmt::print("Saved {} raw reaction event atom-overlap pairs to {}\n", pair_count, filepath);
 }
 
 void ReactionTracker::save_transfer_flow(const std::string& filepath) {
-    ensure_event_pairs();
-    struct TransferRecord {
-        std::uint64_t source_id = 0;
-        std::uint64_t target_id = 0;
-        const std::string* source_formula = nullptr;
-        const std::string* target_formula = nullptr;
-        const std::string* source_smiles = nullptr;
-        const std::string* target_smiles = nullptr;
-        int count = 0;
-        int atom_transfer = 0;
-    };
-
-    std::unordered_map<std::pair<std::uint64_t, std::uint64_t>, TransferRecord, PairU64Hash> records;
-    records.reserve(4096);
-    for (const auto& pair : cached_pairs) {
-        auto key = std::make_pair(pair.reactant->structure_id, pair.product->structure_id);
-        auto& record = records[key];
-        if (record.count == 0) {
-            record.source_id = pair.reactant->structure_id;
-            record.target_id = pair.product->structure_id;
-            record.source_formula = &pair.reactant->formula;
-            record.target_formula = &pair.product->formula;
-            record.source_smiles = &pair.reactant->smiles;
-            record.target_smiles = &pair.product->smiles;
-        }
-        record.count += 1;
-        record.atom_transfer += pair.overlap;
-    }
-
-    std::vector<TransferRecord> sorted;
-    sorted.reserve(records.size());
-    for (const auto& [key, record] : records) sorted.push_back(record);
-    std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
-        if (a.source_id != b.source_id) return a.source_id < b.source_id;
-        return a.target_id < b.target_id;
+    std::vector<const TransferRecord*> sorted;
+    sorted.reserve(transfer_records.size());
+    for (const auto& [key, record] : transfer_records) sorted.push_back(&record);
+    std::sort(sorted.begin(), sorted.end(), [](const TransferRecord* a, const TransferRecord* b) {
+        if (a->source_id != b->source_id) return a->source_id < b->source_id;
+        return a->target_id < b->target_id;
     });
 
     FILE* fp = create_file(filepath);
@@ -580,44 +562,21 @@ void ReactionTracker::save_transfer_flow(const std::string& filepath) {
     fmt::format_to(std::back_inserter(buf),
                    "source_id,target_id,source_formula,target_formula,source_smiles,"
                    "target_smiles,count,atom_transfer,self_loop\n");
-    for (const auto& record : sorted) {
+    for (const auto* record : sorted) {
         fmt::format_to(std::back_inserter(buf), "{},{},{},{},{},{},{},{},{}\n",
-                       record.source_id,
-                       record.target_id,
-                       csv_escape(*record.source_formula),
-                       csv_escape(*record.target_formula),
-                       csv_escape(*record.source_smiles),
-                       csv_escape(*record.target_smiles),
-                       record.count,
-                       record.atom_transfer,
-                       record.source_id == record.target_id ? 1 : 0);
+                       record->source_id,
+                       record->target_id,
+                       csv_escape(record->source_formula),
+                       csv_escape(record->target_formula),
+                       csv_escape(record->source_smiles),
+                       csv_escape(record->target_smiles),
+                       record->count,
+                       record->atom_transfer,
+                       record->source_id == record->target_id ? 1 : 0);
         if (buf.size() >= 65536) flush_buf(fp, buf);
     }
     flush_buf(fp, buf);
     fclose(fp);
     transfer_edge_count = static_cast<int>(sorted.size());
     fmt::print("Saved {} raw transfer-flow edges to {}\n", sorted.size(), filepath);
-}
-
-void ReactionTracker::brief_report() const {
-    fmt::print("\n=== Reaction Tracker Report ===\n");
-    fmt::print("Total molecules tracked: {}\n", all_molecules.size());
-    fmt::print("Active molecules: {}\n", active_molecules.size());
-    fmt::print("Reaction events detected: {}\n", events.size());
-
-    if (!events.empty()) {
-        std::map<std::string, int> counts;
-        for (const auto& event : events) {
-            std::string key = join_formulas(event.reactants) + " -> " + join_formulas(event.products);
-            counts[key] += 1;
-        }
-        std::vector<std::pair<std::string, int>> sorted(counts.begin(), counts.end());
-        std::sort(sorted.begin(), sorted.end(),
-                  [](const auto& a, const auto& b) { return a.second > b.second; });
-        int limit = std::min<int>(10, static_cast<int>(sorted.size()));
-        fmt::print("\nTop {} most common reactions:\n", limit);
-        for (int i = 0; i < limit; ++i) {
-            fmt::print("  {}: {} times\n", sorted[i].first, sorted[i].second);
-        }
-    }
 }
