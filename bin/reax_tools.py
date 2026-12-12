@@ -46,7 +46,7 @@ def run_python(args: list[str]) -> int:
 def print_help() -> None:
     print(
         "ReaxTools\n\n"
-        "Version: 2.3\n\n"
+        "Version: 2.4\n\n"
         "Analyze mode (C++ core):\n"
         "  reax_tools analyze -f <trajectory> [analysis options]\n"
         "  reax_tools -f <trajectory> [analysis options]\n"

@@ -109,6 +109,29 @@ reax_tools summary -f output
 
 `plot` generates all recommended figures in one pass.
 
+## Performance (v2.4)
+
+ReaxTools 2.4 introduces a rewritten C++17 core with near-linear $O(N)$ scaling from 10K to 10M atoms per frame:
+
+- **O(1) reaction tracking**: atom-indexed lookup replaces the $O(M^2)$ active-molecule scan, with linear-time event atom-overlap aggregation.
+- **Fast ring detection**: Euler / 2-core pruning, canonical DFS symmetry breaking, and 64-bit bitmask minimal-ring filtering.
+- **Fast canonical SMILES**: zero-allocation fast paths for 1–2 heavy-atom species plus a thread-local exact graph cache.
+- **Zero-copy I/O & parallel pipeline**: POSIX `mmap` / buffered line parsing, contiguous atom/bond/molecule storage with cross-batch `System` reuse, CSR half-shell neighbor lists (including mixed-PBC slabs such as `pp pp ff`), and a persistent worker thread pool.
+
+Replicated 5-frame energetic-MD scaling benchmark (Release `-O3`, local ext4):
+
+| System size | v2.3 (`-nt 4`) | v2.4 (`-nt 1`) | v2.4 (`-nt 4`) | Speedup (`-nt 4` / `-nt 1`) |
+| --- | ---: | ---: | ---: | ---: |
+| 10K atoms (10,368) | 0.330 s | 0.033 s | 0.027 s | 12.2× / 13.1× |
+| 31K atoms (31,104) | 2.663 s | 0.092 s | 0.082 s | 32.5× / 33.9× |
+| 104K atoms (103,680) | 43.201 s | 0.454 s | 0.291 s | **148.5×** / **103.5×** |
+| 1.0M atoms (995,328) | ~1.22 hr* | 5.211 s | 3.768 s | ~1,168×* |
+| 3.0M atoms (2,985,984) | ~11.1 hr* | 16.281 s | 11.685 s | ~3,415×* |
+| 10M atoms (9,953,280) | ~5.1 day* | 65.312 s | —† | ~7,262×* (`-nt 1`) |
+
+\* v2.3 runtimes above 104K atoms are extrapolated from its measured $O(N^2)$ fit; v2.4 runtimes are directly measured up to 10M atoms.  
+† For multi-million-atom single frames on 32 GB RAM machines, use `-nt 1` to keep only one frame in memory and avoid swap overhead.
+
 ## Current limitations
 
 1. LAMMPS dump files must use a restricted triclinic box; the optional

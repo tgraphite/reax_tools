@@ -21,7 +21,7 @@ static void write_run_log(double elapsed_sec,
     fmt::print(fp, "[run]\n");
     fmt::print(fp, "schema_version = 2.1\n");
     fmt::print(fp, "program = ReaxTools\n");
-    fmt::print(fp, "version = {}\n", "2.3");
+    fmt::print(fp, "version = {}\n", "2.4");
     fmt::print(fp, "identity_model = canonical-smiles-v1\n");
     fmt::print(fp, "smiles_model = reax-canonical-v1\n");
     fmt::print(fp, "command = {}\n", command_line);
@@ -78,7 +78,7 @@ static void write_run_log(double elapsed_sec,
 
 int run_analysis(int argc, const char* const* argv) {
     auto start_time = std::chrono::high_resolution_clock::now();
-    fmt::print("ReaxTools 2.3\n");
+    fmt::print("ReaxTools 2.4\n");
     fmt::print("High-performance reactive MD post-processing\n\n");
 
     std::string command_line;
