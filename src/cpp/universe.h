@@ -17,6 +17,7 @@ class Universe {
     Counter<int>* ring_counter = new Counter<int>();
     Counter<int>* atom_bonded_num_counter = new Counter<int>();
 
+    std::string first_frame_settings;
     int frames_processed = 0;
     int incomplete_frames = 0;
     std::size_t atoms_first_frame = 0;

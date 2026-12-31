@@ -52,6 +52,14 @@ class FrameContract(unittest.TestCase):
                             ["H2" if z == "pp" else "H"],
                         )
 
+    def test_explicit_nonperiodic_cell(self):
+        _, err, _ = self.analyze(
+            XYZ.replace(" Properties=", ' pbc="F F F" Properties=')
+        )
+        self.assertFalse(err)
+        _, err, _ = self.analyze("2\nno cell\nH 2 2 2\nH 2 2 3\n")
+        self.assertIn("Warning: no cell information", err)
+
     def test_tail_warning_and_no_partial_reaction(self):
         for nt in ("1", "4"):
             for data in (XYZ, dump("pp")):

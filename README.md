@@ -2,13 +2,13 @@
 
 **English** · [中文](README_zh.md) · [Worked example](docs/walkthrough.md) · [Release notes](CHANGELOG.md)
 
-ReaxTools identifies molecules, counts bonds and rings, and follows atoms through reactive molecular dynamics trajectories. It accepts XYZ and LAMMPS dump files from ReaxFF, machine-learned potentials and AIMD. The analysis uses coordinates, elements and coordination limits. It does not require force-field bond orders.
+ReaxTools tracks molecule counts, bonds and reaction events in reactive molecular dynamics trajectories and maps the reaction network. Compare product accumulation and reaction channels across temperatures, formulations or starting structures in one table.
 
-**New here?** [N₂O appears 105 times in this trajectory. Why are only 13 molecules left?](docs/walkthrough.md) Start from 40 frames of coordinates, balance the events, identify 37 distinct groups of atoms and trace the two nitrogen atoms back to an existing N–N unit.
+**[What keeps changing when the water count levels off?](docs/walkthrough.md)** In the sample trajectory, the water count grows from 12 to 69. The first third accounts for a net gain of 52. By the final third, just 5 of 351 events change the water count. Follow the four panels to see how hydrogen redistributes, then compare the same measurements across runs.
 
-[![Three ways to count N₂O and a short N–O contact](docs/n2o.png)](docs/walkthrough.md)
+[![Molecules, changes in bond counts, water balance and selected network edges](docs/overview.png)](docs/walkthrough.md)
 
-> **Upgrading from 2.4**　Competing bonds are now optimized together. In the bundled example the event count changes from 1,417 to 1,191. Reprocess comparison runs from the raw trajectories with the same version and settings, using fresh output directories.
+ReaxTools reads XYZ and LAMMPS dumps from ReaxFF, machine-learned potentials and AIMD. Bond perception uses coordinates, elements and coordination limits without requiring force-field bond orders.
 
 ## First run
 
@@ -22,12 +22,16 @@ cd reax_tools
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target reax_tools_core -j 4
-./bin/reax_tools_core --version
-./bin/reax_tools_core -f test/energetic.xyz -o output/base -nt 4 --dump 1 --dumpxyz 1
-python3 examples/trace_n2o.py output/base
+./bin/reax_tools_core -f test/energetic.xyz -o output/base
 ```
 
-The core runs independently. The last command uses only the Python 3.8+ standard library. Check `output/base/reax_tools.log` for 40 accepted frames of 2,592 atoms, zero skipped frames, 140 structures, 103 formulas, 1,191 events and 692 transfer edges. Follow the [walkthrough](docs/walkthrough.md) to interpret them.
+Follow the [illustrated walkthrough](docs/walkthrough.md) from water counts to the reaction network. The Python 3.8+ standard library is enough to build a table with one row per run.
+
+```bash
+python3 examples/compare_runs.py output/base --tail 13 > output/comparison.csv
+```
+
+For multiple runs, replace `output/base` with `output/run-*` to match their individual directories. The example compares initial and final counts, means over the last 13 frames, changes in bond counts, forward and reverse event counts and net transfers. [Choose measurements for your system](docs/walkthrough.md#compare).
 
 ### Install plotting tools
 
@@ -44,14 +48,17 @@ Individual commands include `counts`, `events`, `network`, `flow`, `focus` and `
 ## Analyze your own trajectory
 
 ```bash
-./bin/reax_tools_core -f dump.lammpstrj -t C,H,O,N -o output/run1
+./bin/reax_tools_core -f dump.lammpstrj -t C,H,O,N -o output/run-01
 ./bin/reax_tools_core --help
 ```
 
 - **Atom identity** must persist between frames. XYZ without IDs uses row order. For numeric LAMMPS types, `-t` lists the elements in type order, starting at 1.
 - **Coordinates and cell** use Å. Extended XYZ supports general triclinic cells, with `Lattice` ordered as `ax ay az bx by bz cx cy cz`. LAMMPS supports orthogonal boxes and restricted triclinic boxes with `xy xz yz`. General triclinic dump headers are unsupported. Only periodic axes use images. Fixed and shrink-wrapped faces, including mixed `f`, `s` and `m` pairs, are nonperiodic.
-- **Time and gaps** use saved frame numbers starting at 1. Incomplete frames with fewer atoms than declared trigger a warning and are skipped. Accepted frames are numbered consecutively. Check `incomplete_frames_skipped`. The core logs `--timestep` and `--sampling-freq` as metadata. Events have no lifetime filter.
+- **Time and gaps** use saved frame numbers starting at 1. Incomplete frames with fewer atoms than declared trigger a warning and are skipped. Accepted frames are numbered consecutively. The core logs `--timestep` and `--sampling-freq` as metadata. Events have no lifetime filter.
 - **Resources** default to four frame workers. Try `-nt 1` for large systems and `--no-rings` when rings are unnecessary. Dense competition can increase both runtime and memory. Measure a short segment before choosing concurrency.
+
+<details>
+<summary>Analysis options and structure export</summary>
 
 |Option|Effect|
 |---|---|
@@ -64,23 +71,33 @@ Individual commands include `counts`, `events`, `network`, `flow`, `focus` and `
 |`--dumpxyz N`|Write the same frames to a single multi-frame `<basename>.marked.xyz`|
 |`--mark-ring-atoms`|Replace the data molecule-ID with the smallest detected ring size, or 0 if absent or disabled|
 
+</details>
+
 ## Read the results
 
 |File|Question|
 |---|---|
-|`reax_tools.log`|Which version, command, settings and accepted frame count were used?|
-|`molecules.csv`, `species_count.csv`|How many of each structure are present? Join on structure IDs as strings to preserve every digit.|
+|`molecules.csv`, `species_count.csv`|Which species accumulate, and which rise and fall?|
 |`bond_count.csv`, `atom_bonded_num_count.csv`, `ring_count.csv`|Which element pairs, coordination counts and 5–8 membered rings change?|
 |`reaction_events.csv`|Which molecules change together? The frame number identifies the later snapshot.|
-|`reaction_event_pairs.csv`|How many atoms does each reactant share with each product within one event?|
 |`transfer_flow.csv`|How often does each directed structure pair occur, and how many atoms does it carry in total?|
+
+Repeated analysis of the same trajectory with the same settings gives consistent counts. Use one version across all runs in a comparison. [Upgrade notes](CHANGELOG.md) · [Bond perception](docs/bonding.md)
+
+<details>
+<summary>Structure identity, per-frame data and run log</summary>
+
+|File|Question|
+|---|---|
+|`reax_tools.log`|Which version, command, settings and accepted frame count were used?|
+|`reaction_event_pairs.csv`|How many atoms does each reactant share with each product within one event?|
 |`frame_*.data`, `*.marked.xyz`|Which atoms and bonds change? Track atom IDs across frames. Molecule ranks are frame-local.|
 
-**Bond perception.** The core maximizes total edge weight under coordination limits. Each candidate has weight `max(1, round(10⁶ × (1 − d²/R²)))` for pair cutoff R. It keeps only bonds shared by all optimal assignments. A symmetric site may have spare capacity. For the same candidate graph and integer weights, relabeling atoms and mapping back preserves the bonds. Reapplying selection to those bonds also leaves them unchanged. See [algorithm and tests](docs/bonding.md).
-
-**Identity and events.** Explicit-hydrogen connectivity distinguishes [constitutional isomers](test/isomer_probe/README.md). Components above 200 atoms or without a canonical representation use formula-level identity. These graphs cannot establish physical bond order, charge, spin or stereochemistry. An event requires a change of structure identity for at least one atom. A pure exchange between identical species updates membership silently. Larger events can still contain self-loops. Multiple physical steps can occur between snapshots.
+Explicit-hydrogen connectivity distinguishes [constitutional isomers](test/isomer_probe/README.md). Components above 200 atoms or without a canonical representation use formula-level identity. Bond order, charge, spin and stereochemistry require additional information. An event requires a change of structure identity for at least one atom. Pure exchange between identical species updates membership silently.
 
 Marked XYZ provides `id`, `molecule`, `molsize`, `ringsize`, `formula`, `molmass` and `mol<element>` columns. The element list follows `-t` or the first frame. Some OVITO versions skip the string formula field while reading the numeric fields. Element type IDs in data dumps persist across frames.
+
+</details>
 
 ## Citation
 

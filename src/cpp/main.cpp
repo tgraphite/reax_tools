@@ -35,6 +35,7 @@ static void write_run_log(double elapsed_sec,
 
     fmt::print(fp, "[parameters]\n");
     fmt::print(fp, "vdw_scale = {:.6f}\n", RVDW_FACTOR);
+    fmt::print(fp, "{}", uv.first_frame_settings);
     fmt::print(fp, "threads = {}\n", NUM_THREADS);
     fmt::print(fp, "dump_steps = {}\n", FLAG_DUMP_STRUCTURE ? std::to_string(DUMP_STEPS) : "disabled");
     fmt::print(fp, "dumpxyz_steps = {}\n", FLAG_DUMP_XYZ ? std::to_string(DUMP_XYZ_STEPS) : "disabled");
@@ -50,6 +51,7 @@ static void write_run_log(double elapsed_sec,
     fmt::print(fp, "species = {}\n", uv.species_counter->species_count());
     fmt::print(fp, "formulas = {}\n", uv.species_counter->formula_count());
     fmt::print(fp, "events = {}\n", uv.reaction_tracker ? uv.reaction_tracker->get_event_count() : 0);
+    fmt::print(fp, "event_pairs = {}\n", uv.reaction_tracker ? uv.reaction_tracker->get_pair_count() : 0);
     fmt::print(fp, "transfer_edges = {}\n\n",
                uv.reaction_tracker ? uv.reaction_tracker->get_transfer_edge_count() : 0);
 
@@ -81,7 +83,6 @@ int run_analysis(int argc, const char* const* argv) {
     auto start_time = std::chrono::high_resolution_clock::now();
     fmt::print("ReaxTools {}\n", REAX_VERSION);
     if (argc == 2 && std::string(argv[1]) == "--version") return 0;
-    fmt::print("High-performance reactive MD post-processing\n\n");
 
     std::string command_line;
     for (int i = 0; i < argc; ++i) {
@@ -133,10 +134,9 @@ int run_analysis(int argc, const char* const* argv) {
     double elapsed_sec = std::chrono::duration<double>(end_time - start_time).count();
     write_run_log(elapsed_sec, command_line, uv);
 
-    fmt::print("\nSummary\n");
-    fmt::print("  elapsed time     {:.3f} s\n", elapsed_sec);
-    fmt::print("  output directory {}\n", OUTPUT_DIR);
-    fmt::print("  run log          reax_tools.log\n");
+    fmt::print("{} frames, {} species", uv.frames_processed, uv.species_counter->species_count());
+    if (FLAG_TRACK_REACTIONS) fmt::print(", {} reaction events", uv.reaction_tracker->get_event_count());
+    fmt::print(" in {:.3f} s\nResults: {}\n", elapsed_sec, OUTPUT_DIR);
 
     return 0;
 }

@@ -145,12 +145,9 @@ public:
 
     void process_frame(int frame_id, const std::vector<Molecule*>& molecules);
     void finalize(int last_frame);
-    void ensure_event_pairs() {}  // no-op: pairs are streamed incrementally
-
-    void save_raw_events(const std::string& filepath);
-    void save_raw_event_pairs(const std::string& filepath);
     void save_transfer_flow(const std::string& filepath);
 
+    std::size_t get_pair_count() const { return pair_count; }
     int get_event_count() const { return next_event_id; }
     int get_molecule_count() const { return static_cast<int>(total_molecules_created); }
     int get_transfer_edge_count() const { return transfer_edge_count; }

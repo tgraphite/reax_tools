@@ -249,7 +249,7 @@ void ReactionTracker::create_reaction_event(
     ensure_streams_open();
     const int event_id = next_event_id++;
     if (!check_atom_conservation(reactants, products)) {
-        fmt::print("Warning: Reaction event {} does not conserve atoms!\n", event_id);
+        fmt::print(stderr, "Warning: Reaction event {} does not conserve atoms!\n", event_id);
     }
 
     if (events_fp != nullptr) {
@@ -528,18 +528,6 @@ void ReactionTracker::finalize(int last_frame) {
     }
 }
 
-void ReactionTracker::save_raw_events(const std::string& filepath) {
-    ensure_streams_open();
-    close_streams();
-    fmt::print("Saved {} raw reaction events to {}\n", next_event_id, filepath);
-}
-
-void ReactionTracker::save_raw_event_pairs(const std::string& filepath) {
-    ensure_streams_open();
-    close_streams();
-    fmt::print("Saved {} raw reaction event atom-overlap pairs to {}\n", pair_count, filepath);
-}
-
 void ReactionTracker::save_transfer_flow(const std::string& filepath) {
     std::vector<const TransferRecord*> sorted;
     sorted.reserve(transfer_records.size());
@@ -572,5 +560,4 @@ void ReactionTracker::save_transfer_flow(const std::string& filepath) {
     flush_buf(fp, buf);
     fclose(fp);
     transfer_edge_count = static_cast<int>(sorted.size());
-    fmt::print("Saved {} raw transfer-flow edges to {}\n", sorted.size(), filepath);
 }

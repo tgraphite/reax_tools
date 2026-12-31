@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import sys
 from pathlib import Path
 
 import pandas as pd
@@ -300,7 +301,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Plot and filter ReaxTools raw outputs")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    summary = sub.add_parser("summary", help="Validate and summarize a ReaxTools output directory")
+    summary = sub.add_parser("summary", help="Summarize species and reaction counts")
     summary.add_argument("-f", "--file", required=True, help="ReaxTools output directory")
 
     plot = sub.add_parser("plot", help="Generate default plots from a ReaxTools output directory")
@@ -367,11 +368,12 @@ def main() -> int:
     if args.command == "summary":
         bundle = load_bundle(args.file)
         print(f"Output directory: {bundle.root}")
-        print(f"Identity model: {bundle.log.get('run', {}).get('identity_model', 'unknown')}")
         run = bundle.log.get("run", {})
         results = bundle.log.get("results", {})
         print(f"Frames: {run.get('frames', 'unknown')}")
-        print(f"Incomplete frames skipped: {run.get('incomplete_frames_skipped', 'unknown')}")
+        skipped = run.get("incomplete_frames_skipped")
+        if skipped and skipped != "0":
+            print(f"Warning: skipped {skipped} incomplete frames", file=sys.stderr)
         print(f"Species: {len(bundle.molecules)}")
         print(f"Formulas: {len({m.formula for m in bundle.molecules.values()})}")
         if bundle.tracks_reactions:

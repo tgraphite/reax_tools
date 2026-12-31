@@ -5,8 +5,6 @@ Requires only the Python standard library. Atom IDs are one-based here.
 """
 
 from collections import Counter, defaultdict
-from pathlib import Path
-import argparse
 import csv
 import math
 import re
@@ -175,22 +173,3 @@ def analyze(root):
         associations=channels[("H3N", "N2O"), ("H3N3O",)],
         separations=channels[("H3N3O",), ("H3N", "N2O")],
     )
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "output", type=Path, help="Directory produced from test/energetic.xyz"
-    )
-    data = analyze(parser.parse_args().output)
-    columns = ["N3O4", "H4N", "H3N", "H2O", "NO2", "N2O", "N2"]
-    print("frame", *columns, "entries_to_date", "unique_to_date", sep="\t")
-    for t, _, entries, unique in data["series"]:
-        print(t, *(data["inventory"][t][x] for x in columns), entries, unique, sep="\t")
-    for key, value in data.items():
-        if key not in ("inventory", "series"):
-            print(key, value)
-
-
-if __name__ == "__main__":
-    main()

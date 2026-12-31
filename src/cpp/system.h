@@ -189,9 +189,7 @@ inline bool operator==(const Molecule& lhs, const Molecule& rhs) {
 class System {
 public:
     bool to_destroy = false;
-    bool has_boundaries = false;
 
-    bool is_first_frame = false;
     bool is_last_frame = false;
 
     int total_atoms = 0;

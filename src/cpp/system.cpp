@@ -219,8 +219,6 @@ System::~System() {
 
 void System::reset_for_reuse() {
     to_destroy = false;
-    has_boundaries = false;
-    is_first_frame = false;
     is_last_frame = false;
     total_atoms = 0;
     frame_id = 0;
@@ -346,7 +344,6 @@ void System::load_xyz(FastLineReader& reader) {
     }
 
     cell = frame_cell;
-    has_boundaries = cell.valid && cell.any_periodic();
     if (lattice_present && !cell.valid) {
         fmt::print(stderr, "Warning: singular Lattice, disabling periodic boundaries\n");
     }
@@ -601,7 +598,6 @@ void System::load_lammpstrj(FastLineReader& reader) {
     Cell frame_cell;
     frame_cell.set_lammps_restricted(xhi - xlo, yhi - ylo, zhi - zlo, xy, xz, yz, {xlo, ylo, zlo}, pbc);
     cell = frame_cell;
-    has_boundaries = cell.valid && cell.any_periodic();
     if (!cell.valid) {
         fmt::print(stderr, "Error: singular LAMMPS dump box\n");
         return;
@@ -1084,58 +1080,21 @@ void System::set_types() {
 }
 
 void System::finish() {
-    std::string header = fmt::format("{:<8} {:<8} {:<8} {:<8}", "Frame", "Atoms", "Bonds", "Mols");
-    std::string formatting = "{:<8} {:<8} {:<8} {:<8} {}";
+    if (frame_id % 1000 == 0) fmt::print("Processed {} frames\n", frame_id);
 
-    std::string ring_str = "";
-
-    if (!FLAG_NO_RINGS) {
-        for (int i = MIN_RING_SIZE; i <= MAX_RING_SIZE; i++) {
-            header += fmt::format(" R{:<5}", i);
-
-            if (ring_counts.find(i) != ring_counts.end()) {
-                ring_str += fmt::format(" {:<6}", ring_counts[i]);
-            }
-            else {
-                ring_str += fmt::format(" {:<6}", 0);
-            }
-        }
+    static bool warned_pbc = false;
+    if (!cell.valid && !warned_pbc) {
+        fmt::print(stderr, "Warning: no cell information at frame {}. Check periodic boundaries.\n", frame_id);
+        warned_pbc = true;
     }
 
-    bool should_print_frame = frame_id <= 10 || (frame_id <= 100 && frame_id % 10 == 0) || frame_id % 100 == 0;
-
-    if (frame_id <= 1) {
-        fmt::print(header);
-        fmt::print("\n");
-    }
-
-    if (should_print_frame) {
-        fmt::print(formatting, frame_id, atoms.size(), bonds.size(), molecules.size(), ring_str);
-        fmt::print("\n");
-    }
-
-    static int has_warned_pbc = 5;
-    if (!this->has_boundaries && has_warned_pbc > 0) {
-        fmt::print("**** WARNING **** : No PBC info, cost much more time and results may be inaccurate!\n");
-        has_warned_pbc--;
-    }
-    else if (!this->has_boundaries && has_warned_pbc == 0) {
-        fmt::print("**** WARNING **** : No more PBC warnings, you'd better know what you are doing!\n");
-        has_warned_pbc--;
-    }
-
-    static int has_warned_atom_lost = 5;
     const bool check_prev = has_prev_atom_count || (prev_sys != nullptr);
     const std::size_t prev_n = has_prev_atom_count ? prev_atom_count : (prev_sys ? prev_sys->atoms.size() : 0);
-    if (check_prev) {
-        if (prev_n != atoms.size() && has_warned_atom_lost > 0) {
-            fmt::print("**** WARNING **** : Detected ATOM LOST, reactions may be inaccurate!\n");
-            has_warned_atom_lost--;
-        }
-        else if (prev_n != atoms.size() && has_warned_atom_lost == 0) {
-            fmt::print("**** WARNING **** : No more ATOM LOST warnings, you'd better know what you are doing!\n");
-            has_warned_atom_lost--;
-        }
+    static bool warned_count = false;
+    if (check_prev && prev_n != atoms.size() && !warned_count) {
+        warned_count = true;
+        fmt::print(stderr, "Warning: atom count changed from {} to {} at frame {}. Check atom IDs.\n",
+                   prev_n, atoms.size(), frame_id);
     }
 }
 

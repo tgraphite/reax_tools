@@ -75,7 +75,7 @@ def print_help() -> None:
         "  reax_tools focus -f <flow.csv|output_dir>       centered Sankey views\n"
         "  reax_tools events -f <events.csv|output_dir>    reaction-event plot\n"
         "  reax_tools molecules -f <csv|output_dir>        SMILES molecule drawings\n"
-        "  reax_tools summary -f <output_dir>              output validation summary\n"
+        "  reax_tools summary -f <output_dir>              summarize species and reaction counts\n"
         "\n"
         "Use `reax_tools analyze --help` for the full C++ option table.\n"
         "Use `reax_tools <command> --help` for a Python command.\n",

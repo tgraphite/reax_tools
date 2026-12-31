@@ -1,102 +1,101 @@
-# Where did the two nitrogen atoms in N₂O come from?
+# What keeps changing when the water count levels off?
 
-[Home](../README.md) · [中文](walkthrough_zh.md) · [Analysis script](../examples/trace_n2o.py)
+[Home](../README.md) · [中文](walkthrough_zh.md) · [Compare multiple runs](#compare)
 
-A thick arrow in a reaction network can look like the principal route to a product. Test that intuition with the [40 frames in this repository](../test/energetic.xyz). At the default cutoff, N₂O appears **105 times** across successive frames. Only **37 distinct groups** of N, N and O atoms account for those appearances. **13 molecules** remain in the last frame. Each count answers a different question.
+In the final third of the [sample trajectory](../test/energetic.xyz), the water count stays between 69 and 72, yet ReaxTools records 351 reaction events. Does water keep forming and disappearing, or do most changes involve other species? Start with molecule counts, then follow the bonds, reaction counts and network edges.
 
-![Cumulative N₂O entries, distinct atom triples and current inventory diverge. N 669 and O 831 cross the cutoff for a single saved frame.](n2o.png)
+![Molecule counts, changes in bond counts, water balance by stage and selected net transfers](overview.png)
 
-## 1. Start with the trajectory
-
-Run from the repository root into a fresh directory. After building the C++17 core, only the Python 3.8+ standard library is needed for this analysis.
+After [building the core](../README.md), run these commands from the project root. The second uses only the Python standard library.
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target reax_tools_core -j 4
-./bin/reax_tools_core -f test/energetic.xyz -o output/base -nt 4 --dump 1 --dumpxyz 1
-python3 examples/trace_n2o.py output/base
+./bin/reax_tools_core -f test/energetic.xyz -o output/base
+python3 examples/compare_runs.py output/base --tail 13 > output/comparison.csv
 ```
 
-`--dump 1` writes the bonds in `frame_1.data` through `frame_40.data`. Open `energetic.marked.xyz`, written by `--dumpxyz 1`, in OVITO to inspect molecule membership. For a long run, get the counts first and export structures over a time window of interest.
+The 40 saved frames span 39 intervals. We divide them into three stages of 13 intervals each. The sample lacks a physical time scale, so we compare equal numbers of sampling intervals.
 
-**Check atom identity first.** This file supplies a cell, elements and coordinates. It has no ID column. We assume rows follow the same atoms across frames, with the first atom numbered 1. Export persistent IDs if the simulation sorts atoms independently in each frame. Even an exact element balance cannot detect a swap of two atoms of the same element. The file gives no temperature, sampling interval or preparation history. We use saved frame numbers throughout. The default time parameters in the log cannot supply missing metadata.
+## 1　When do products accumulate?
 
-In `reax_tools.log`, check version 2.4.1, 40 accepted frames, 2,592 atoms at both ends and zero skipped frames. The run gives 140 structure IDs, 103 formulas, 1,191 events and 692 directed transfer edges. Check the references and aggregation with these commands.
+In panel A, H₄N falls sharply while H₃N and water rise. Water goes from 12 to 64 molecules in the first third, accounting for **91% of its net increase**. N₃O₄ consumption continues well beyond this stage. Over the next two stages its count drops by another 27 as N₂ continues to accumulate.
 
-```bash
-python3 test/check_reax_outputs.py output/base
-python3 test/audit_event_network_consistency.py output/base
-```
+|Formula|Start|End of early stage|End of middle stage|End of late stage|
+|---|---:|---:|---:|---:|
+|H₄N|121|6|2|3|
+|H₃N|95|149|149|148|
+|H₂O|12|64|72|69|
+|N₃O₄|149|40|19|13|
+|NO₂|0|49|55|55|
+|N₂|1|32|38|41|
 
-Expect 3,350 event-pair rows with 12,550 shared atoms summed over all pairs. An atom may contribute at several times. A missing frame can combine several changes into a single interval. Inspect any gaps before interpreting events.
+Labels follow the output files, where H₃N denotes NH₃. Each entry counts molecules present at that point. Panel A uses `molecules.csv` to group columns in `species_count.csv` by formula and adds the counts within each group. For comparisons across runs, the mean over a common final window smooths out fluctuations. Here the last 13 frames average **70.31 water molecules**.
 
-## 2. Find a time window in the inventory
+## 2　How does the bonding environment of hydrogen change?
 
-Each column after `frame` in `species_count.csv` is a structure ID. Join to `id` in `molecules.csv` to find the formula and SMILES. **Keep IDs as strings** to avoid losing digits in spreadsheets. Sum structures of the same formula to inspect trends, then recover the individual structures before interpreting bond changes. The script prints these counts among others.
+Panel B subtracts the starting count from each series in `bond_count.csv`. N–H falls from 769 to 610 while O–H rises from 95 to 254. The curves mirror one another. **Hydrogen bound to nitrogen drops by 159 and hydrogen bound to oxygen rises by 159.** The first third accounts for 136 of that shift.
 
-|Frame|N₃O₄|H₄N|H₃N|H₂O|NO₂|N₂O|N₂|
-|---:|---:|---:|---:|---:|---:|---:|---:|
-|1|149|121|95|12|0|0|1|
-|2|88|32|158|51|13|10|10|
-|10|49|6|157|62|47|20|28|
-|20|28|5|153|67|55|21|35|
-|40|13|3|148|69|55|13|41|
+How much of the change appears in water? The net gain of 57 water molecules accounts for 114 O–H bonds, or 72% of the net increase. Other oxygen-containing species account for the remaining 45. Compare these two quantities across formulations to see how much of the increase in O–H bonds ends up in water.
 
-Frame 1 already contains H₃N and water. Treat it as the start of observation. From frames 1 to 2, N–H in `bond_count.csv` falls from 769 to 672 while O–H rises from 95 to 192. Together with the drop in H₄N and increase in water, these matched changes of 97 suggest substantial early redistribution of hydrogen. Counts alone cannot identify 97 independent proton transfers or assign charges.
+## 3　How much activity lies behind the plateau?
 
-At frames 20 and 40 there are 55 NO₂ molecules. Over that interval N₂O falls from 21 to 13 even as cumulative entries rise. To explain why, follow the individual atoms that leave and re-enter the inventory.
+Each row of `reaction_events.csv` describes a change between adjacent snapshots. For each event, subtract the number of water molecules among the reactants from the number among the products. Panel C sums gains and losses separately, showing both as positive amounts.
 
-## 3. Separate complete events from transfer edges
+|Stage|All events|Events changing the water count|Water gained|Water lost|Net change|
+|---|---:|---:|---:|---:|---:|
+|Early|446|60|58|6|+52|
+|Middle|394|13|11|3|+8|
+|Late|351|5|1|4|−3|
 
-|Question|Evidence|Example|
-|---|---|---|
-|Which molecules changed together in a frame interval?|`reaction_events.csv` contains one event per row. Keep repeated entries when splitting lists on semicolons.|The complete combination H₃N + N₂O → H₃N₃O occurs 41 times. Its reverse also occurs 41 times.|
-|How many atoms did a particular reactant contribute to a product?|`reaction_event_pairs.csv` gives shared counts. Use structure dumps to identify the atoms.|Event 277 has two pairs, sharing 3 and 4 atoms respectively.|
-|How often did a directed structure pair occur across all events?|`transfer_flow.csv` sums the pairs.|N₂O → H₃N₃O has `count` 42 and `atom_transfer` 126.|
+**Only 5 late events change the water count.** During that same stage H₃N + N₃O₃ → H₃N₄O₃ occurs 18 times and the reverse occurs 16 times. Together they account for 34 events and contribute a net gain of two H₃N₄O₃ molecules. Use the sum of forward and reverse counts to compare channel activity and each channel’s net contribution to explain product accumulation.
 
-Where does the extra edge come from? Look up `event_id` 201 at frame 6. The complete change reads N₂ + H₄NO + N₂O → HN₂O + H₃N₃O. All three N₂O atoms enter H₃N₃O. This larger event contributes to the same arrow as the two-body association.
+## 4　Which changes connect through the network?
 
-**Why does the graph show another number?** The default network hides self-loops, cancels opposite transfers and then filters the strongest edges. The raw H₄N → H₃N row has 125 pairs sharing 500 atoms. The reverse has 20 pairs sharing 80 atoms. The graph shows a net atom transfer of 500 − 80 = 420. This includes atoms retained together in the fragment. It cannot count transferred hydrogens.
+Panel D shows selected edges from `transfer_flow.csv`. Sum `atom_transfer` by ordered formula pair, then subtract the reverse sum. The arrow labels count net transfers of atoms between the two formulas. An atom can contribute at multiple times.
 
-The script groups atoms by the frame-local `molecule` column. It then compares **sets of persistent atom IDs** across frames. Let Sₜ be the set of independent N₂O triples at frame t. Entries are the members of Sₜ absent from the previous set. Exits are the reverse difference. The script checks each inventory change against N₂O products minus reactants summed over events in that frame.
+- **H₄N → H₃N** carries 500 atoms forward and 80 back, a net of 420. The formulas share both N and H. This edge mostly counts the part retained as H₄N becomes H₃N.
+- **H₄N → H₂O** carries 62 forward and one back. Hydrogen is the only element common to both formulas. The net transfer between these species is therefore 61 hydrogen atoms.
+- **N₃O₄ → N₃O₃** has a net transfer of 114. Look for all three changes together in the reaction table. The complete equation **2 H₄N + N₃O₄ → 2 H₃N + H₂O + N₃O₃** occurs eight times, all in the first third.
 
-- **Inventory balance** gives 0 initially + 105 entries − 92 exits = 13 at the end.
-- **Distinct triples** number 37 across the union of all frames. The other 68 entries are reappearances of the same atoms as independent N₂O.
-- **Immediate returns** occur in 27 three-frame windows. H₃N and N₂O join for one frame and separate with both original memberships restored. Equal forward and reverse totals alone would not establish this.
+**Water accumulates early as hydrogen shifts from nitrogen to oxygen. H₄N supplies some of the hydrogen in water. Later, water gains and losses are both small while nitrogen-containing species continue to associate and separate.**
 
-## 4. Inspect individual bonds
+<a id="compare"></a>
 
-In frames 8, 9 and 10, select atoms 807, 831 and 875 together with 668, 669, 670 and 671 in OVITO. The first group starts as N₂O, the second as H₃N. Compare the last two columns of the `Bonds` sections in the data files. A link between N 669 and O 831 appears at frame 9 and disappears at frame 10. N 807–N 875 persists throughout.
+## 5　How do I compare a dozen trajectories?
 
-|Frame|Minimum-image distance 669–831 in Å|Membership|
-|---:|---:|---|
-|8|2.053|H₃N and N₂O|
-|9|1.940|H₃N₃O|
-|10|2.516|H₃N and N₂O|
-
-The N–O cutoff is 1.20 × (1.55 + 1.70) / 2 = 1.950 Å. The distance at frame 9 falls inside by only about 0.010 Å. Reducing the scale to 1.15 removes this link. Call it a **cutoff-sensitive short contact**. The three snapshots cannot establish an intermediate with a distinct lifetime.
-
-A second process occurs in the same interval. In event 277, HN₃O₃ splits into N₂O and HNO₂. The frame 9 entry in the script's `examples` lists {645, 839, 883} and {648, 830, 834, 947}, accounting for the two overlaps of 3 and 4. From frame 8 to 9 the graph loses N 830–O 839 while retaining N 645–N 883 and N 883–O 839.
-
-**A single formula equation can hide different bond changes.** Among 17 HN₃O₃ → N₂O + HNO₂ events, 12 lose an N–O edge and 5 lose an N–N edge. Two examples of the latter at frame 2 lose 875–956 and 1011–1160 respectively. The formulas and overlap sizes alone cannot uniquely assign the two event numbers to the two atom groups. The script compares the memberships and edges directly.
-
-## 5. Change the cutoff and test the interpretation
+First, process the same trajectory at three cutoff scales to see which measurements depend on bond perception.
 
 ```bash
-for r in 1.15 1.25; do
-  ./bin/reax_tools_core -f test/energetic.xyz -r "$r" -o "output/r$r" --dump 1 --dumpxyz 1
-  python3 examples/trace_n2o.py "output/r$r"
+for r in 1.15 1.20 1.25; do
+  ./bin/reax_tools_core -f test/energetic.xyz -r "$r" -o "output/scale-$r"
 done
+python3 examples/compare_runs.py output/scale-* --tail 13 > output/scales.csv
 ```
 
-|Scale|Events|N₂O entries / exits|Final N₂O|Immediate returns|Continuously linked N pairs through first appearance / distinct N pairs|
-|---:|---:|---:|---:|---:|---:|
-|1.15|1,116|110 / 91|19|18|47 / 47|
-|1.20|1,191|105 / 92|13|27|37 / 37|
-|1.25|1,364|115 / 105|10|50|36 / 36|
+|Scale|Late mean H₂O|Late mean N₂|O–H gain|All events|H₃N + N₃O₃ ⇌ H₃N₄O₃ forward / reverse|H₄N → H₃N net atoms|
+|---|---:|---:|---:|---:|---:|---:|
+|1.15|70.31|46.92|159|1,116|9 / 9|424|
+|1.20|70.31|40.31|159|1,191|67 / 66|420|
+|1.25|70.31|36.85|159|1,364|121 / 117|408|
 
-**These frames support inheritance of an existing N–N unit in N₂O.** For each pair first seen in an independent N₂O molecule, trace its N–N edge back to frame 1. It is present in every saved frame through that first appearance. The observation holds across the three scales even though the populations differ. Counts of HN₃O₃ splits change from 17 to 17 to 5. The evidence for the origin of the nitrogen pair is stronger than the evidence for a unique elementary pathway, branching fraction or rate constant. Breaking and re-forming a bond between snapshots would remain invisible.
+All three settings give the same late mean for water and the same net O–H gain. The mean N₂ count drops from 46.92 to 36.85 as the cutoff grows. Association and separation counts also vary sharply. **Water accumulation and hydrogen redistribution are the most consistent trends here.** When comparing N₂ production across conditions, check the ranking of conditions at each scale.
 
-Two experimental questions informed this analysis. A [condensed-phase ADN decomposition study](https://doi.org/10.1021/jp963116j) examined when products including N₂O and NO₂ appeared. [Oxley and colleagues used ¹⁵N labeling](https://digitalcommons.uri.edu/chm_facpubs/876/) to trace the nitrogen source. The example lacks the metadata to reconstruct their experimental conditions. Geometric continuity alone cannot replace isotope evidence.
+For example, suppose you have four formulations with three independent runs each. Save the results in directories such as `output/run-A1` and `output/run-A2`. This command gives one row per run and switches the network measurement to H₄N → H₂O.
 
-For your own trajectories, establish atom identity, cell, periodicity and sampling interval first. Compare independent runs. Investigate short contacts with more frequent snapshots and available bond-order or electronic information. Report occupancy, entries, distinct memberships and cutoff settings separately. With Matplotlib installed, run `python3 examples/plot_n2o.py output/base` to regenerate the figure.
+```bash
+python3 examples/compare_runs.py output/run-* --tail 13 \
+  --species H4N,H3N,H2O,N3O4,NO2,N2 --bonds N-H,O-H,N-N \
+  --channel 'H3N+N3O3=H3N4O3' --edge H4N,H2O > output/comparison.csv
+```
+
+1. **Match observation windows.** Use the same version, bond settings, sampling interval and duration. Choose the final window in physical time. Here `--tail 13` averages the last 13 saved frames. For different system sizes, consider reporting the net product gain per 100 initial reactant molecules.
+2. **Measure variation within each formulation.** Each trajectory contributes one late mean. Plot all three independent values for each formulation with their mean and standard deviation. Compare differences between formulations with the spread among replicates.
+3. **Explain the difference using panels A to D.** Do runs with more water also gain more O–H bonds? Does more hydrogen move from H₄N to water? When event counts rise, examine both directions of the channels that grew and their net contributions to the product.
+
+The [comparison script](../examples/compare_runs.py) uses the exact formulas and bond headers from the original tables. It matches the full composition on both sides of a reaction. Repeat formulas for coefficients, as in `--channel 'H4N+H4N+N3O4=H3N+H3N+H2O+N3O3'`. With Matplotlib installed, run `python3 examples/plot_overview.py output/base` to redraw the example.
+
+<details>
+<summary>Optional prompt for an AI assistant investigating an outlier</summary>
+
+Find the channels contributing most to the difference in net product counts between groups. Use atom IDs to check connectivity around the key frames, rapid reversals and cutoff sensitivity.
+
+</details>

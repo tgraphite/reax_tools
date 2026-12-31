@@ -198,7 +198,14 @@ void Universe::process_traj() {
         curr_system->frame_id = ++frames_processed;
         if (curr_system->frame_id == 1) {
             atoms_first_frame = curr_system->atoms.size();
-            curr_system->is_first_frame = true;
+            for (const auto& [type, element] : curr_system->type_itos) {
+                first_frame_settings += fmt::format("type_{} = {}\n", type, element);
+            }
+            for (const auto& [types, squared] : curr_system->bond_radius_sq) {
+                if (types.first > types.second) continue;
+                first_frame_settings += fmt::format("cutoff_{}_{} = {:.6f}\n",
+                    types.first, types.second, std::sqrt(squared));
+            }
         }
         atoms_last_frame = curr_system->atoms.size();
         curr_system->has_prev_atom_count = have_prev_atom_count;
@@ -242,21 +249,6 @@ void Universe::process_traj() {
                     std::unique(dumpxyz_elements.begin(), dumpxyz_elements.end()), dumpxyz_elements.end());
             }
             curr_system->dump_xyz_marked(dumpxyz_file, dumpxyz_elements);
-        }
-
-        if (curr_system->is_first_frame) {
-            fmt::print("Atom Types: ");
-            for (auto& pair : curr_system->type_itos) {
-                fmt::print("{}: {}, ", pair.first, pair.second);
-            }
-            fmt::print("\n");
-
-            fmt::print("Bond radius: ");
-            for (auto& pair : curr_system->bond_radius_sq) {
-                fmt::print("{}-{} {:.3f}, ", curr_system->type_itos[pair.first.first],
-                    curr_system->type_itos[pair.first.second], std::sqrt(pair.second));
-            }
-            fmt::print("\n");
         }
 
         curr_system->finish();
@@ -420,8 +412,6 @@ void Universe::process_traj() {
     }
 #endif
 
-    fmt::print("\n\n");
-
     if (dumpxyz_file != nullptr) {
         fclose(dumpxyz_file);
         dumpxyz_file = nullptr;
@@ -430,7 +420,6 @@ void Universe::process_traj() {
     species_counter->analyze_frame_species();
     if (FLAG_TRACK_REACTIONS && reaction_tracker != nullptr) {
         reaction_tracker->finalize(frames_processed);
-        reaction_tracker->ensure_event_pairs();
     }
 
 #ifdef REAX_ENABLE_THREADS
@@ -439,8 +428,6 @@ void Universe::process_traj() {
         save_tasks.emplace_back([&]() { species_counter->save_species_count(); });
         save_tasks.emplace_back([&]() { species_counter->save_molecules(); });
         if (FLAG_TRACK_REACTIONS && reaction_tracker != nullptr) {
-            save_tasks.emplace_back([&]() { reaction_tracker->save_raw_events("reaction_events.csv"); });
-            save_tasks.emplace_back([&]() { reaction_tracker->save_raw_event_pairs("reaction_event_pairs.csv"); });
             save_tasks.emplace_back([&]() { reaction_tracker->save_transfer_flow("transfer_flow.csv"); });
         }
         PersistentBatchPool save_pool(std::min<int>(NUM_THREADS, static_cast<int>(save_tasks.size())));
@@ -451,8 +438,6 @@ void Universe::process_traj() {
         species_counter->save_species_count();
         species_counter->save_molecules();
         if (FLAG_TRACK_REACTIONS && reaction_tracker != nullptr) {
-            reaction_tracker->save_raw_events("reaction_events.csv");
-            reaction_tracker->save_raw_event_pairs("reaction_event_pairs.csv");
             reaction_tracker->save_transfer_flow("transfer_flow.csv");
         }
     }
