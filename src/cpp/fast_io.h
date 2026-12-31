@@ -284,7 +284,7 @@ inline bool read_raw_xyz_frame(FastLineReader& reader, std::string& out) {
     if (natoms <= 0) return false;
 
     // Comment line (or first atom line for legacy comment-less XYZ)
-    if (!reader.next_line(lb, le)) return false;
+    if (!reader.next_line(lb, le)) return true;  // send count-only tail to the frame validator
     out.append(lb, static_cast<std::size_t>(le - lb));
     out.push_back('\n');
 
@@ -339,7 +339,8 @@ inline bool read_raw_lammpstrj_frame(FastLineReader& reader, std::string& out) {
             }
         }
     }
-    if (!found_atoms_header || natoms <= 0) return false;
+    if (natoms <= 0) return false;
+    if (!found_atoms_header) return true;
 
     int read_atoms = 0;
     while (read_atoms < natoms && reader.next_line(lb, le)) {
@@ -433,7 +434,10 @@ inline bool slice_xyz_frame(const char*& cur, const char* end, RawFrameSlice& ou
     }
     if (natoms <= 0 || frame_start == nullptr) return false;
 
-    if (!next_line_mem(lb, le)) return false;
+    if (!next_line_mem(lb, le)) {
+        out = {frame_start, static_cast<std::size_t>(cur - frame_start)};
+        return true;
+    }
 
     int read_atoms = 0;
     {
@@ -497,7 +501,11 @@ inline bool slice_lammpstrj_frame(const char*& cur, const char* end, RawFrameSli
             }
         }
     }
-    if (!found_atoms_header || natoms <= 0) return false;
+    if (natoms <= 0) return false;
+    if (!found_atoms_header) {
+        out = {frame_start, static_cast<std::size_t>(cur - frame_start)};
+        return true;
+    }
 
     int read_atoms = 0;
     while (read_atoms < natoms && next_line_mem(lb, le)) {

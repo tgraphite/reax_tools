@@ -72,7 +72,7 @@ transfer_flow:
   filter_max_reactions: false
   filter_max_molecules: false
   filter_max_subgraphs: 3
-  layout: sfdp
+  layout: fdp
   dpi: 300
   title:
     enabled: true
@@ -87,7 +87,7 @@ transfer_flow:
     bgcolor: white
     rankdir: LR
     splines: spline
-    overlap: "false"
+    overlap: "vpsc"
     outputorder: edgesfirst
     margin: "0.05"
     pad: "0.10"
@@ -100,7 +100,7 @@ transfer_flow:
     size: ""
     K: "1.0"
     maxiter: "2000"
-    start: random
+    start: 42
   nodes:
     shape: ellipse
     style: filled

@@ -21,7 +21,7 @@ static void write_run_log(double elapsed_sec,
     fmt::print(fp, "[run]\n");
     fmt::print(fp, "schema_version = 2.1\n");
     fmt::print(fp, "program = ReaxTools\n");
-    fmt::print(fp, "version = {}\n", "2.4");
+    fmt::print(fp, "version = {}\n", REAX_VERSION);
     fmt::print(fp, "identity_model = canonical-smiles-v1\n");
     fmt::print(fp, "smiles_model = reax-canonical-v1\n");
     fmt::print(fp, "command = {}\n", command_line);
@@ -29,19 +29,19 @@ static void write_run_log(double elapsed_sec,
     fmt::print(fp, "output_dir = {}\n", OUTPUT_DIR);
     fmt::print(fp, "elapsed_s = {:.6f}\n", elapsed_sec);
     fmt::print(fp, "frames = {}\n", uv.frames_processed);
+    fmt::print(fp, "incomplete_frames_skipped = {}\n", uv.incomplete_frames);
     fmt::print(fp, "atoms_first_frame = {}\n", uv.atoms_first_frame);
     fmt::print(fp, "atoms_last_frame = {}\n\n", uv.atoms_last_frame);
 
     fmt::print(fp, "[parameters]\n");
     fmt::print(fp, "vdw_scale = {:.6f}\n", RVDW_FACTOR);
     fmt::print(fp, "threads = {}\n", NUM_THREADS);
-    fmt::print(fp, "max_neighbors = {}\n", MAX_NEIGH);
     fmt::print(fp, "dump_steps = {}\n", FLAG_DUMP_STRUCTURE ? std::to_string(DUMP_STEPS) : "disabled");
     fmt::print(fp, "dumpxyz_steps = {}\n", FLAG_DUMP_XYZ ? std::to_string(DUMP_XYZ_STEPS) : "disabled");
     fmt::print(fp, "rings = {}\n", FLAG_NO_RINGS ? "disabled" : "enabled");
     fmt::print(fp, "reaction_events = {}\n", FLAG_TRACK_REACTIONS ? "enabled" : "disabled");
-    fmt::print(fp, "transfer_flow = {}\n", FLAG_NO_REACTIONS ? "disabled" : "enabled");
-    fmt::print(fp, "stable_time = {}\n", STABLE_TIME_FRAMES);
+    fmt::print(fp, "transfer_flow = {}\n", FLAG_TRACK_REACTIONS ? "enabled" : "disabled");
+    fmt::print(fp, "lifetime_filter = disabled\n");
     fmt::print(fp, "timestep_fs = {:.6f}\n", TIMESTEP_FS);
     fmt::print(fp, "sampling_freq = {}\n", SAMPLING_FREQ);
     fmt::print(fp, "smiles_max_atoms = {}\n\n", reax_smiles::kMaxSmilesAtoms);
@@ -57,12 +57,12 @@ static void write_run_log(double elapsed_sec,
     fmt::print(fp, "species_count.csv\n");
     fmt::print(fp, "bond_count.csv\n");
     fmt::print(fp, "atom_bonded_num_count.csv\n");
-    fmt::print(fp, "ring_count.csv\n");
+    if (!FLAG_NO_RINGS) fmt::print(fp, "ring_count.csv\n");
     if (FLAG_TRACK_REACTIONS) {
         fmt::print(fp, "reaction_events.csv\n");
         fmt::print(fp, "reaction_event_pairs.csv\n");
+        fmt::print(fp, "transfer_flow.csv\n");
     }
-    if (!FLAG_NO_REACTIONS) fmt::print(fp, "transfer_flow.csv\n");
     if (FLAG_DUMP_STRUCTURE) fmt::print(fp, "frame_*.data\n");
     if (FLAG_DUMP_XYZ) {
         fmt::print(fp, "{}.marked.xyz\n", std::filesystem::path(INPUT_FILE).stem().string());
@@ -72,13 +72,15 @@ static void write_run_log(double elapsed_sec,
 
     fmt::print(fp, "[validation]\n");
     fmt::print(fp, "audit_basis = raw atom-overlap transfer events\n");
-    fmt::print(fp, "status = generated audit-ready raw outputs\n");
+    fmt::print(fp, "status = {}\n", uv.incomplete_frames ? "warning: skipped incomplete frames" :
+                                                        "generated audit-ready raw outputs");
     fclose(fp);
 }
 
 int run_analysis(int argc, const char* const* argv) {
     auto start_time = std::chrono::high_resolution_clock::now();
-    fmt::print("ReaxTools 2.4\n");
+    fmt::print("ReaxTools {}\n", REAX_VERSION);
+    if (argc == 2 && std::string(argv[1]) == "--version") return 0;
     fmt::print("High-performance reactive MD post-processing\n\n");
 
     std::string command_line;
@@ -116,7 +118,12 @@ int run_analysis(int argc, const char* const* argv) {
     }
 
     Universe uv;
-    uv.process_traj();
+    try {
+        uv.process_traj();
+    } catch (const std::exception& error) {
+        fmt::print(stderr, "Analysis failed: {}. Discard any partial results.\n", error.what());
+        return 1;
+    }
 
     uv.bond_counter->save_file("bond_count.csv");
     uv.ring_counter->save_file("ring_count.csv");

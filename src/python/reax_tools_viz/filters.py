@@ -65,10 +65,13 @@ def cancel_reverse_transfer_edges(flow: pd.DataFrame, *, direction_by: str = "co
         direction_by = "count"
     fallback_by = "atom_transfer" if direction_by == "count" else "count"
     records = {}
+    loops = []
     for _, row in flow.iterrows():
         source = str(row["source_id"])
         target = str(row["target_id"])
         if source == target:
+            # The caller decides whether to include loops. They have no reverse edge.
+            loops.append(row.to_dict())
             continue
         key = tuple(sorted((source, target)))
         sign = 1 if (source, target) == key else -1
@@ -91,7 +94,7 @@ def cancel_reverse_transfer_edges(flow: pd.DataFrame, *, direction_by: str = "co
             }
         records[key]["count"] += sign * int(row["count"])
         records[key]["atom_transfer"] += sign * int(row["atom_transfer"])
-    rows = []
+    rows = loops
     for rec in records.values():
         direction_value = rec[direction_by] or rec[fallback_by]
         if direction_value == 0:

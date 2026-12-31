@@ -16,7 +16,6 @@
 
 extern int MAX_RING_SIZE;
 extern int MIN_RING_SIZE;
-extern int MAX_NEIGH;
 
 extern int NUM_THREADS;
 extern int DUMP_STEPS;
@@ -32,12 +31,9 @@ extern bool FLAG_DUMP_XYZ;
 extern bool FLAG_MARK_RING_ATOMS;
 
 extern bool FLAG_NO_RINGS;
-extern bool FLAG_NO_REACTIONS;
 
 // Reaction tracking flags (ChemTrayzer-like) - ON by default
 extern bool FLAG_TRACK_REACTIONS;
-extern bool FLAG_NO_TRACK_REACTIONS;
-extern int STABLE_TIME_FRAMES;
 extern float TIMESTEP_FS;
 extern int SAMPLING_FREQ;
 
@@ -182,7 +178,8 @@ class ArgParser {
                       bool is_flag, std::function<bool(std::vector<std::string>)> operation) {
         Option option(short_name, long_name, desc, desc_group, is_flag, operation);
         options[long_name] = option;
-        desc_groups[desc_group].push_back(long_name);
+        // An empty group is reserved for legacy options accepted with a warning.
+        if (!desc_group.empty()) desc_groups[desc_group].push_back(long_name);
     }
 
     /**

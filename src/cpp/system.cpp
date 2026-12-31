@@ -15,6 +15,7 @@
 #include <string_view>
 
 #include "argparser.h"
+#include "bonding/reduce.hpp"
 #include "cell_list.h"
 #include "fmt/format.h"
 #include "reax_counter.h"
@@ -480,10 +481,6 @@ void System::load_xyz(FastLineReader& reader) {
         atoms.push_back(&atom_storage.back());
         ++atom_count;
     }
-
-    if (atom_count != total_atoms) {
-        fmt::print(stderr, "Warning: expected {} atoms in XYZ frame, read {}\n", total_atoms, atom_count);
-    }
 }
 
 void System::load_lammpstrj(FastLineReader& reader) {
@@ -539,8 +536,17 @@ void System::load_lammpstrj(FastLineReader& reader) {
                 const int pos = boundary_start + i;
                 if (pos < ntok && !tok[pos].empty()) {
                     const char flag = static_cast<char>(std::tolower(static_cast<unsigned char>(tok[pos][0])));
-                    if (flag == 'p') pbc[i] = true;
-                    else if (flag == 'f') pbc[i] = false;
+                    // Both faces must be periodic. Fixed and shrink-wrapped
+                    // faces (f, s, m and mixed pairs) never use a periodic image.
+                    const auto boundary = tok[pos];
+                    const bool periodic = flag == 'p' && (boundary.size() == 1 ||
+                        (boundary.size() == 2 && std::tolower(static_cast<unsigned char>(boundary[1])) == 'p'));
+                    if (!periodic && (boundary.size() > 2 ||
+                        boundary.find_first_not_of("fsmFSM") != std::string_view::npos)) {
+                        fmt::print(stderr, "Warning: unknown LAMMPS boundary '{}' in frame {}, "
+                                           "treating axis {} as non-periodic\n", boundary, frame_id, i);
+                    }
+                    pbc[i] = periodic;
                 }
             }
 
@@ -765,10 +771,6 @@ void System::load_lammpstrj(FastLineReader& reader) {
             *type_name_ptr);
         atoms.push_back(&atom_storage.back());
         ++atoms_count;
-    }
-
-    if (atoms_count != total_atoms) {
-        fmt::print(stderr, "Warning: expected {} atoms in LAMMPS dump frame, read {}\n", total_atoms, atoms_count);
     }
 }
 
@@ -1140,7 +1142,6 @@ void System::finish() {
 void System::search_neigh_naive() {
     const float radius_sq = neigh_radius * neigh_radius;
     const std::size_t n = atoms.size();
-    const std::size_t max_n = static_cast<std::size_t>(MAX_NEIGH);
     const bool use_cell = cell.valid;
 
     for (std::size_t i = 0; i < n; ++i) {
@@ -1150,15 +1151,15 @@ void System::search_neigh_naive() {
             Atom* aj = atoms[j];
             const float d2 = use_cell ? cell.distance_sq(ri, aj->coord) : distance_sq(ri, aj->coord);
             if (d2 <= radius_sq) {
-                if (ai->neighs.size() < max_n) ai->neighs.push_back({aj, d2});
-                if (aj->neighs.size() < max_n) aj->neighs.push_back({ai, d2});
+                ai->neighs.push_back({aj, d2});
+                aj->neighs.push_back({ai, d2});
             }
         }
     }
 }
 
 void System::search_neigh_cell_list() {
-    Cell_list cell_list(atoms, neigh_radius, cell, MAX_NEIGH);
+    Cell_list cell_list(atoms, neigh_radius, cell);
     cell_list.search_all_neighbors();
 }
 
@@ -1172,55 +1173,97 @@ void System::search_neigh() {
 }
 
 void System::build_bonds_by_radius() {
-    std::vector<std::pair<Atom*, float>> candidate_id_relative_sq;
-    candidate_id_relative_sq.reserve(MAX_NEIGH);
-
-    const float* rsq_tbl = bond_rsq_flat.data();
-    int* cnt_tbl = bond_counts_flat.data();
+    // All candidate edges compete on equal terms, irrespective of atom order.
+    using Edge = bm::Edge;
     const int stride = type_stride;
-    const uint8_t* is_x = type_is_X.data();
-
-    for (Atom* atom : atoms) {
-        const int ti = atom->type_id;
-        if (is_x[ti] || static_cast<int>(atom->bonded_atoms.size()) >= atom->max_valence) continue;
-
-        const float* row_rsq = rsq_tbl + ti * stride;
-        for (const auto& [neigh, dist_sq] : atom->neighs) {
-            const float bond_sq = row_rsq[neigh->type_id];
-            if (bond_sq <= 0.0f || dist_sq >= bond_sq) continue;
-            candidate_id_relative_sq.emplace_back(neigh, dist_sq / bond_sq);
-        }
-
-        if (candidate_id_relative_sq.size() > 1) {
-            std::sort(candidate_id_relative_sq.begin(), candidate_id_relative_sq.end(),
-                [](const auto& a, const auto& b) { return a.second < b.second; });
-        }
-
-        for (const auto& [tmp_neigh, _] : candidate_id_relative_sq) {
-            if (static_cast<int>(atom->bonded_atoms.size()) >= atom->max_valence) break;
-            if (atom->bonded_atoms.contains(tmp_neigh)) continue;
-            if (static_cast<int>(tmp_neigh->bonded_atoms.size()) >= tmp_neigh->max_valence) continue;
-
-            bond_storage.emplace_back(atom, tmp_neigh);
-            Bond* bond = &bond_storage.back();
-            cnt_tbl[ti * stride + tmp_neigh->type_id]++;
-
-            bonds.push_back(bond);
-            atom->bonds.push_back(bond);
-            tmp_neigh->bonds.push_back(bond);
-            atom->bonded_atoms.push_back(tmp_neigh);
-            tmp_neigh->bonded_atoms.push_back(atom);
-        }
-
-        candidate_id_relative_sq.clear();
+    const auto n = atoms.size();
+    std::vector<int> degree(n, 0);
+    auto valid = [&](Atom* a, Atom* b, float d2) {
+        return a->max_valence > 0 && b->max_valence > 0 && !type_is_X[a->type_id] && !type_is_X[b->type_id] &&
+               d2 < bond_rsq_flat[a->type_id * stride + b->type_id];
+    };
+    auto accept = [&](int i, int j) {
+        Atom* a = atoms[i];
+        Atom* b = atoms[j];
+        bond_storage.emplace_back(a, b);
+        Bond* bond = &bond_storage.back();
+        bond_counts_flat[a->type_id * stride + b->type_id]++;
+        bonds.push_back(bond);
+        a->bonds.push_back(bond);
+        b->bonds.push_back(bond);
+        a->bonded_atoms.push_back(b);
+        b->bonded_atoms.push_back(a);
+    };
+    for (auto* a : atoms) {
+        for (auto [b, d2] : a->neighs)
+            if (valid(a, b, d2))
+                ++degree[a->index];
     }
-
-    // Sync flat bond counts to bond_type_counts map
-    for (int i = 1; i <= total_types; ++i) {
-        for (int j = 1; j <= total_types; ++j) {
-            bond_type_counts[{i, j}] = static_cast<float>(cnt_tbl[i * stride + j]);
+    std::vector<Edge> disputed;
+    for (auto* a : atoms)
+        for (auto [b, d2] : a->neighs) {
+            int i = a->index, j = b->index;
+            if (i >= j || !valid(a, b, d2))
+                continue;
+            if (degree[i] <= a->max_valence && degree[j] <= b->max_valence) {
+                accept(i, j);
+            } else {
+                double cutoff2 = bond_rsq_flat[a->type_id * stride + b->type_id];
+                int w = std::max(1, static_cast<int>(std::llround(1e6 * (1. - d2 / cutoff2))));
+                disputed.push_back({i, j, w});
+            }
+        }
+    // Only vertices with more candidates than slots couple decisions.
+    if (!disputed.empty()) {
+        std::vector<int> parent(n, -1);
+        auto root = [&](int i) {
+            while (parent[i] >= 0) {
+                if (parent[parent[i]] >= 0)
+                    parent[i] = parent[parent[i]];
+                i = parent[i];
+            }
+            return i;
+        };
+        auto overloaded = [&](int i) { return degree[i] > atoms[i]->max_valence; };
+        for (auto e : disputed)
+            if (overloaded(e.i) && overloaded(e.j)) {
+                int i = root(e.i), j = root(e.j);
+                if (i != j) {
+                    if (parent[i] > parent[j])
+                        std::swap(i, j);
+                    parent[i] += parent[j];
+                    parent[j] = i;
+                }
+            }
+        std::unordered_map<int, std::vector<Edge>> groups;
+        for (auto e : disputed)
+            groups[root(overloaded(e.i) ? e.i : e.j)].push_back(e);
+        std::vector<int> local(n, -1);
+        for (auto& [root_id, group] : groups) {
+            // Convert in place. ids maps each local vertex back to an atom.
+            std::vector<int> ids, capacity;
+            for (auto& [i, j, w] : group) {
+                for (int k : {i, j})
+                    if (local[k] < 0) {
+                        local[k] = ids.size();
+                        ids.push_back(k);
+                        capacity.push_back(atoms[k]->max_valence);
+                    }
+                i = local[i];
+                j = local[j];
+            }
+            const auto selected = reduced::select(capacity, group);
+            for (std::size_t k = 0; k < group.size(); ++k) {
+                if (selected[k])
+                    accept(ids[group[k].i], ids[group[k].j]);
+            }
+            for (int v : ids)
+                local[v] = -1;
         }
     }
+    for (int i = 1; i <= total_types; i++)
+        for (int j = 1; j <= total_types; j++)
+            bond_type_counts[{i, j}] = static_cast<float>(bond_counts_flat[i * stride + j]);
 }
 
 void System::build_molecules() {

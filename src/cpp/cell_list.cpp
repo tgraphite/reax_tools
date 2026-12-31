@@ -4,8 +4,8 @@
 #include <cmath>
 #include <vector>
 
-Cell_list::Cell_list(const std::vector<Atom*>& atoms, float in_radius, const Cell& in_cell, int in_max_neigh)
-    : cell(in_cell), radius(in_radius), radius_sq(in_radius * in_radius), max_neigh(in_max_neigh) {
+Cell_list::Cell_list(const std::vector<Atom*>& atoms, float in_radius, const Cell& in_cell)
+    : cell(in_cell), radius(in_radius), radius_sq(in_radius * in_radius) {
     cell_nx = 1;
     cell_ny = 1;
     cell_nz = 1;
@@ -102,7 +102,6 @@ Cell_list::Cell_list(const std::vector<Atom*>& atoms, float in_radius, const Cel
 }
 
 void Cell_list::search_all_neighbors() {
-    const std::size_t max_n = static_cast<std::size_t>(max_neigh);
     const float r2_cut = radius_sq;
     const auto* coords = cell_coords.data();
     Atom* const* ptrs = cell_atom_ptrs.data();
@@ -145,8 +144,8 @@ void Cell_list::search_all_neighbors() {
                             const float d2 = dx * dx + dy * dy + dz * dz;
                             if (d2 < r2_cut) {
                                 Atom* aq = ptrs[q];
-                                if (ap->neighs.size() < max_n) ap->neighs.push_back({aq, d2});
-                                if (aq->neighs.size() < max_n) aq->neighs.push_back({ap, d2});
+                                ap->neighs.push_back({aq, d2});
+                                aq->neighs.push_back({ap, d2});
                             }
                         }
                     }
@@ -201,8 +200,8 @@ void Cell_list::search_all_neighbors() {
                                 const float d2 = dx * dx + dy * dy + dz * dz;
                                 if (d2 < r2_cut) {
                                     Atom* aq = ptrs[q];
-                                    if (ap->neighs.size() < max_n) ap->neighs.push_back({aq, d2});
-                                    if (aq->neighs.size() < max_n) aq->neighs.push_back({ap, d2});
+                                    ap->neighs.push_back({aq, d2});
+                                    aq->neighs.push_back({ap, d2});
                                 }
                             }
                         }
@@ -260,8 +259,8 @@ void Cell_list::search_all_neighbors() {
                                     const float d2 = cell.distance_sq(rp, coords[q]);
                                     if (d2 < r2_cut) {
                                         Atom* aq = ptrs[q];
-                                        if (ap->neighs.size() < max_n) ap->neighs.push_back({aq, d2});
-                                        if (aq->neighs.size() < max_n) aq->neighs.push_back({ap, d2});
+                                        ap->neighs.push_back({aq, d2});
+                                        aq->neighs.push_back({ap, d2});
                                     }
                                 }
                             }
@@ -273,8 +272,8 @@ void Cell_list::search_all_neighbors() {
                                     const float d2 = cell.distance_sq(rp, coords[q]);
                                     if (d2 < r2_cut) {
                                         Atom* aq = ptrs[q];
-                                        if (ap->neighs.size() < max_n) ap->neighs.push_back({aq, d2});
-                                        if (aq->neighs.size() < max_n) aq->neighs.push_back({ap, d2});
+                                        ap->neighs.push_back({aq, d2});
+                                        aq->neighs.push_back({ap, d2});
                                     }
                                 }
                             }

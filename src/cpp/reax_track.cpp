@@ -10,9 +10,6 @@
 #include "string_tools.h"
 
 extern bool FLAG_TRACK_REACTIONS;
-extern int STABLE_TIME_FRAMES;
-extern float TIMESTEP_FS;
-extern int SAMPLING_FREQ;
 
 namespace {
 
@@ -97,12 +94,7 @@ std::string TrackedMolecule::to_string() const {
                        is_active() ? "inf" : std::to_string(end_frame));
 }
 
-ReactionTracker::ReactionTracker(int stable_frames, float ts, int freq)
-    : stable_time_frames(stable_frames),
-      timestep_fs(ts),
-      sampling_frequency(freq),
-      next_event_id(0),
-      last_processed_frame(0) {
+ReactionTracker::ReactionTracker() {
     events_buf.reserve(65536);
     pairs_buf.reserve(65536);
     transfer_records.reserve(4096);
@@ -470,6 +462,8 @@ void ReactionTracker::process_frame(int frame_id, const std::vector<Molecule*>& 
         return;
     }
 
+    // An event requires a change in at least one atom's species identity.
+    // Pure exchanges between identical species still update molecule membership.
     std::vector<int> changed_atoms;
     for (const Molecule* mol : molecules) {
         const std::uint64_t new_sid = mol->structure_id;

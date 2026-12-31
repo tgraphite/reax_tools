@@ -6,3 +6,9 @@ web/** linguist-documentation
 doc/** linguist-documentation
 bin/** linguist-generated
 node_modules/** linguist-vendored
+# Legacy run directories stay in Git for reference, outside release archives.
+/test/energetic_v3 export-ignore
+/test/energetic_v4 export-ignore
+/test/gpumd_v3 export-ignore
+/test/isomer_probe/out_isomerization export-ignore
+/test/isomer_probe/out_mixture export-ignore

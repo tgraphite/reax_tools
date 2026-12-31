@@ -70,7 +70,12 @@ def load_bundle(output_dir: str | Path, validate: bool = True) -> RunBundle:
 
 
 def validate_bundle(bundle: RunBundle) -> None:
-    missing = [name for name in REQUIRED_FILES if not (bundle.root / name).exists()]
+    required = REQUIRED_FILES.copy()
+    if not bundle.counts_rings:
+        required.remove("ring_count.csv")
+    if not bundle.tracks_reactions:
+        required.difference_update({"reaction_events.csv", "reaction_event_pairs.csv", "transfer_flow.csv"})
+    missing = sorted(name for name in required if not (bundle.root / name).exists())
     if missing:
         raise FileNotFoundError(f"Missing ReaxTools output files: {', '.join(missing)}")
 
@@ -82,6 +87,9 @@ def validate_bundle(bundle: RunBundle) -> None:
     unknown = set(species.columns[1:]) - molecule_ids
     if unknown:
         raise ValueError(f"species_count.csv references unknown molecule ids: {sorted(unknown)[:10]}")
+
+    if not bundle.tracks_reactions:
+        return
 
     flow = pd.read_csv(
         bundle.root / "transfer_flow.csv", dtype={"source_id": str, "target_id": str}

@@ -5,12 +5,12 @@ PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="$PROJECT_DIR/bin"
 VENV_DIR="$PROJECT_DIR/venv"
 
-echo "Installing ReaxTools 2.1"
+echo "Installing ReaxTools $(cat "$PROJECT_DIR/VERSION")"
 echo "Project directory: $PROJECT_DIR"
 
 echo ""
 echo "[1/4] Checking build tools"
-for tool in cmake g++ gcc; do
+for tool in cmake "${CXX:-c++}"; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "Error: $tool not found. Please install cmake and a C++17 compiler first." >&2
         echo "  Debian/Ubuntu: sudo apt install cmake g++" >&2
@@ -22,7 +22,7 @@ done
 echo ""
 echo "[2/4] Building C++ analysis core"
 cmake -S "$PROJECT_DIR" -B "$PROJECT_DIR/build" -DCMAKE_BUILD_TYPE=Release
-cmake --build "$PROJECT_DIR/build" -j"$(nproc 2>/dev/null || echo 4)"
+cmake --build "$PROJECT_DIR/build" --target reax_tools_core -j"$(nproc 2>/dev/null || echo 4)"
 
 echo ""
 echo "[3/4] Configuring Python environment"
@@ -86,15 +86,9 @@ esac
 
 touch "$shell_rc"
 export_path_line="export PATH=\"\$PATH:$BIN_DIR\""
-temp_file="$(mktemp)"
-grep -v "ReaxTools installation" "$shell_rc" | grep -v "$BIN_DIR" > "$temp_file" 2>/dev/null || true
-mv "$temp_file" "$shell_rc"
-
-{
-    echo ""
-    echo "# ReaxTools installation"
-    echo "$export_path_line"
-} >> "$shell_rc"
+if ! grep -Fqx "$export_path_line" "$shell_rc"; then
+    printf '\n# ReaxTools installation\n%s\n' "$export_path_line" >> "$shell_rc"
+fi
 
 chmod +x "$BIN_DIR/reax_tools" "$BIN_DIR/reax_tools.py" "$BIN_DIR/reax_tools_core" 2>/dev/null || true
 

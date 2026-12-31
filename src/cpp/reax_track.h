@@ -95,10 +95,6 @@ private:
     };
     std::unordered_map<std::pair<std::uint64_t, std::uint64_t>, TransferRecord, PairU64Hash> transfer_records;
 
-    int stable_time_frames = 3;
-    float timestep_fs = 0.25f;
-    int sampling_frequency = 10;
-
     int next_event_id = 0;
     std::size_t pair_count = 0;
     std::size_t total_molecules_created = 0;
@@ -144,7 +140,7 @@ private:
     void detect_reactions_from_changes(int frame_id, const std::vector<int>& changed_atoms);
 
 public:
-    ReactionTracker(int stable_frames = 3, float ts = 0.25f, int freq = 10);
+    ReactionTracker();
     ~ReactionTracker();
 
     void process_frame(int frame_id, const std::vector<Molecule*>& molecules);
@@ -161,6 +157,3 @@ public:
 };
 
 extern bool FLAG_TRACK_REACTIONS;
-extern int STABLE_TIME_FRAMES;
-extern float TIMESTEP_FS;
-extern int SAMPLING_FREQ;

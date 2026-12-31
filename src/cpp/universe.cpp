@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <atomic>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -23,8 +24,7 @@
 #include "universe.h"
 
 Universe::Universe() {
-    // FLAG_TRACK_REACTIONS is true by default
-    reaction_tracker = new ReactionTracker(STABLE_TIME_FRAMES, TIMESTEP_FS, SAMPLING_FREQ);
+    reaction_tracker = new ReactionTracker();
 }
 
 Universe::~Universe() {
@@ -89,6 +89,7 @@ public:
         }
         {
             std::lock_guard<std::mutex> lock(mtx_);
+            failure_ = nullptr;
             task_fn_ = &fn;
             task_count_ = count;
             next_idx_.store(0, std::memory_order_relaxed);
@@ -103,6 +104,7 @@ public:
         // Wait for all workers to finish this batch
         std::unique_lock<std::mutex> lock(mtx_);
         cv_done_.wait(lock, [this]() { return active_workers_ == 0; });
+        if (failure_) std::rethrow_exception(failure_);
     }
 
 private:
@@ -112,7 +114,15 @@ private:
         while (true) {
             const std::size_t idx = next_idx_.fetch_add(1, std::memory_order_relaxed);
             if (idx >= count) break;
-            fn(idx);
+            try {
+                fn(idx);
+            } catch (...) {
+                // Keep the batch and callback alive until all workers have stopped.
+                std::lock_guard<std::mutex> lock(mtx_);
+                if (!failure_) failure_ = std::current_exception();
+                next_idx_.store(count, std::memory_order_relaxed);
+                return;
+            }
         }
     }
 
@@ -135,6 +145,7 @@ private:
         }
     }
 
+    std::exception_ptr failure_;
     int num_workers_ = 0;
     std::vector<std::thread> workers_;
     std::mutex mtx_;
@@ -173,7 +184,18 @@ void Universe::process_traj() {
     std::size_t prev_atom_count = 0;
     bool have_prev_atom_count = false;
 
+    // Keep partial frames out of both counters and reaction tracking.
+    auto complete = [](const System& sys) {
+        return !sys.atoms.empty() && sys.atoms.size() == static_cast<std::size_t>(sys.total_atoms);
+    };
+    auto warn_incomplete = [&](const System& sys) {
+        if (sys.total_atoms <= 0) return;
+        ++incomplete_frames;
+        fmt::print(stderr, "Warning: skipping incomplete {} frame {} (expected {} atoms, read {})\n",
+                   is_xyz ? "XYZ" : "LAMMPS dump", sys.frame_id, sys.total_atoms, sys.atoms.size());
+    };
     auto finalize_frame_serial = [&](System* curr_system) {
+        curr_system->frame_id = ++frames_processed;
         if (curr_system->frame_id == 1) {
             atoms_first_frame = curr_system->atoms.size();
             curr_system->is_first_frame = true;
@@ -262,7 +284,11 @@ void Universe::process_traj() {
                 else if (is_xyz)
                     curr_system.load_xyz(r);
 
-                if (curr_system.atoms.empty()) continue;
+                if (!complete(curr_system)) {
+                    warn_incomplete(curr_system);
+                    if (curr_system.total_atoms > 0) ++curr_frame_id;
+                    continue;
+                }
 
                 curr_system.process_this();
                 curr_system.prepare_counters();
@@ -321,11 +347,14 @@ void Universe::process_traj() {
                 else if (is_xyz) first_sys->load_xyz(*fallback_reader);
             }
 
-            if (!first_sys->atoms.empty()) {
+            if (complete(*first_sys)) {
                 first_sys->process_this();
                 first_sys->prepare_counters();
                 finalize_frame_serial(first_sys);
                 curr_frame_id++;
+            } else {
+                warn_incomplete(*first_sys);
+                if (first_sys->total_atoms > 0) ++curr_frame_id;
             }
         }
 
@@ -373,7 +402,7 @@ void Universe::process_traj() {
                 else if (is_xyz)
                     sys->load_xyz(mem_reader);
 
-                if (!sys->atoms.empty()) {
+                if (complete(*sys)) {
                     sys->process_this();
                     sys->prepare_counters();
                     batch_valid[idx] = 1;
@@ -383,13 +412,14 @@ void Universe::process_traj() {
             for (std::size_t idx = 0; idx < batch_count; ++idx) {
                 if (batch_valid[idx]) {
                     finalize_frame_serial(batch_systems[idx].get());
+                } else {
+                    warn_incomplete(*batch_systems[idx]);
                 }
             }
         }
     }
 #endif
 
-    frames_processed = curr_frame_id - 1;
     fmt::print("\n\n");
 
     if (dumpxyz_file != nullptr) {
@@ -399,7 +429,7 @@ void Universe::process_traj() {
 
     species_counter->analyze_frame_species();
     if (FLAG_TRACK_REACTIONS && reaction_tracker != nullptr) {
-        reaction_tracker->finalize(curr_frame_id - 1);
+        reaction_tracker->finalize(frames_processed);
         reaction_tracker->ensure_event_pairs();
     }
 

@@ -1,4 +1,4 @@
-# Isomer identity probe (ReaxTools 2.3)
+# Isomer identity probe (ReaxTools 2.4.1)
 
 This probe checks structural identity on a pair of constitutional isomers with
 the same molecular formula, C2H6O:
@@ -7,7 +7,7 @@ the same molecular formula, C2H6O:
 - dimethyl ether (DME): C0-O2-C1
 
 The atom order (C, C, O, H x 6) and the atom IDs are identical in both
-frames, so the trajectory is a valid, atom-conserving isomerization.
+frames, so this is an atom-conserving test of identity. The two snapshots do not establish a reaction mechanism.
 
 ## Files
 
@@ -15,8 +15,6 @@ frames, so the trajectory is a valid, atom-conserving isomerization.
 | --- | --- |
 | `isomerization_ethanol_to_dme.xyz` | 2 frames, 9 atoms: ethanol then DME |
 | `mixture_ethanol_plus_dme.xyz` | 1 frame, 18 atoms: both isomers coexist |
-| `out_isomerization/` | 2.3 analysis of the 2-frame trajectory |
-| `out_mixture/` | 2.3 analysis of the coexisting-isomer frame |
 
 The geometries were generated once with RDKit/ETKDG+MMFF and are stored as
 plain XYZ; RDKit is not needed to reproduce the analysis.
@@ -25,12 +23,12 @@ plain XYZ; RDKit is not needed to reproduce the analysis.
 
 ```bash
 ./bin/reax_tools_core -f test/isomer_probe/isomerization_ethanol_to_dme.xyz \
-  -o test/isomer_probe/out_isomerization -nt 1
+  -o output/isomers/isomerization -nt 1
 ./bin/reax_tools_core -f test/isomer_probe/mixture_ethanol_plus_dme.xyz \
-  -o test/isomer_probe/out_mixture -nt 1
+  -o output/isomers/mixture -nt 1
 ```
 
-## Observed result (ReaxTools 2.3)
+## Observed result (ReaxTools 2.4.1)
 
 Both frames contain 9 atoms, 8 bonds and 1 molecule. The two structures receive
 different IDs and different canonical SMILES:

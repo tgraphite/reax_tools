@@ -15,6 +15,7 @@ from .filters import (
 )
 from .io import (
     load_bundle,
+    parse_run_log,
     load_molecule_labels,
     read_reaction_events,
     read_transfer_flow,
@@ -189,6 +190,8 @@ def _draw_transfer_view(
     csv_path = output_dir / f"{stem}_filtered.csv"
     png_path = output_dir / f"{stem}.png"
     filtered.to_csv(csv_path, index=False)
+    if filtered.empty:
+        return [csv_path]
     draw_transfer_graph(
         build_transfer_graph(filtered),
         png_path,
@@ -210,7 +213,7 @@ def _draw_default_transfer_views(raw_flow: pd.DataFrame, output_dir: Path, netwo
             output_dir,
             network_config,
             stem=f"molecule_transfer_top{max_molecules}",
-            title=f"Top {max_molecules} molecules by atom transfer",
+            title=f"Top {max_molecules} structures by net atom transfer",
             max_molecules=max_molecules,
             max_subgraphs=int(network_config.get("filter_max_subgraphs")) if network_config.get("filter_max_subgraphs") else None,
             use_colors=use_colors,
@@ -222,7 +225,7 @@ def _draw_default_transfer_views(raw_flow: pd.DataFrame, output_dir: Path, netwo
             output_dir,
             network_config,
             stem=f"reaction_transfer_top{max_reactions}",
-            title=f"Top {max_reactions} reactions by atom transfer",
+            title=f"Top {max_reactions} structure pairs by net atom transfer",
             max_reactions=max_reactions,
             max_subgraphs=int(network_config.get("filter_max_subgraphs")) if network_config.get("filter_max_subgraphs") else None,
             use_colors=use_colors,
@@ -251,9 +254,9 @@ def _draw_network_command(args, *, legacy_flow: bool = False) -> int:
     max_molecules = int(network_config.get("filter_max_molecules")) if network_config.get("filter_max_molecules") else None
     stem = f"reaction_transfer_top{max_reactions}" if max_reactions else f"molecule_transfer_top{max_molecules}" if max_molecules else "molecule_transfer"
     title = (
-        f"Top {max_reactions} reactions by atom transfer"
+        f"Top {max_reactions} structure pairs by net atom transfer"
         if max_reactions
-        else f"Top {max_molecules} molecules by atom transfer"
+        else f"Top {max_molecules} structures by net atom transfer"
         if max_molecules
         else "Molecule transfer"
     )
@@ -315,7 +318,7 @@ def main() -> int:
     network.add_argument("-f", "--file", required=True, help="transfer_flow.csv or ReaxTools output directory")
     network.add_argument("--template", help="YAML plot template")
     network.add_argument("--top", type=int, help="Compatibility alias for --max-reactions")
-    network.add_argument("--max-reactions", type=int, help="Keep the strongest N reactions")
+    network.add_argument("--max-reactions", type=int, help="Keep the strongest N directed structure pairs")
     network.add_argument("--max-molecules", type=int, help="Keep the strongest N molecules and their direct transfers")
     network.add_argument("--max-subgraphs", type=int, help="Keep the largest N connected molecule groups")
     network.add_argument("--layout", choices=["dot", "fdp", "sfdp", "neato"])
@@ -365,8 +368,22 @@ def main() -> int:
         bundle = load_bundle(args.file)
         print(f"Output directory: {bundle.root}")
         print(f"Identity model: {bundle.log.get('run', {}).get('identity_model', 'unknown')}")
-        print(f"Molecules: {len(bundle.molecules)}")
+        run = bundle.log.get("run", {})
+        results = bundle.log.get("results", {})
+        print(f"Frames: {run.get('frames', 'unknown')}")
+        print(f"Incomplete frames skipped: {run.get('incomplete_frames_skipped', 'unknown')}")
+        print(f"Species: {len(bundle.molecules)}")
+        print(f"Formulas: {len({m.formula for m in bundle.molecules.values()})}")
+        if bundle.tracks_reactions:
+            print(f"Events: {results.get('events', 'unknown')}")
+            print(f"Transfer edges: {results.get('transfer_edges', 'unknown')}")
+        else:
+            print("Reaction tracking disabled")
         return 0
+
+    if args.command in {"network", "events", "focus", "flow"} and Path(args.file).is_dir():
+        if parse_run_log(Path(args.file) / "reax_tools.log").get("parameters", {}).get("reaction_events") == "disabled":
+            parser.error("This run used --no-track-reactions. Rerun analysis with tracking enabled.")
 
     if args.command in {"plot", "counts"}:
         path = _input_path(args.file)
@@ -375,6 +392,8 @@ def main() -> int:
         config = _resolve_config(path, args.template)
         files = [bundle.root / name for name in COUNT_FILES] if bundle else [path]
         for count_file in files:
+            if bundle and not bundle.counts_rings and count_file.name == "ring_count.csv":
+                continue
             if count_file.exists():
                 written = plot_count_file(
                     count_file,
@@ -386,7 +405,7 @@ def main() -> int:
                 )
                 for output in written:
                     print(f"Wrote {output}")
-        if args.command == "plot":
+        if args.command == "plot" and bundle and bundle.tracks_reactions:
             flow_args = argparse.Namespace(
                 layout=None,
                 max_molecules=None,

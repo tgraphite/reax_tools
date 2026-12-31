@@ -7,7 +7,6 @@
 
 int MAX_RING_SIZE = 8;
 int MIN_RING_SIZE = 5;
-int MAX_NEIGH = 10;
 
 int NUM_THREADS = 4;
 int DUMP_STEPS = 10;
@@ -23,12 +22,9 @@ bool FLAG_DUMP_XYZ = false;
 bool FLAG_MARK_RING_ATOMS = false;
 
 bool FLAG_NO_RINGS = false;
-bool FLAG_NO_REACTIONS = false;
 
 // Reaction tracking flags (ChemTrayzer-like)
 bool FLAG_TRACK_REACTIONS = true;
-bool FLAG_NO_TRACK_REACTIONS = false;
-int STABLE_TIME_FRAMES = 3;
 float TIMESTEP_FS = 0.25f;
 int SAMPLING_FREQ = 10;
 
@@ -221,17 +217,18 @@ bool operation_set_flag_no_rings(std::vector<std::string> input_string) {
     return true;
 }
 bool operation_set_flag_no_reactions(std::vector<std::string> input_string) {
-    FLAG_NO_REACTIONS = true;
+    fmt::print(stderr, "Warning: --no-reactions is obsolete and ignored. "
+                       "Use --no-track-reactions to omit both events and transfer flow.\n");
     return true;
 }
 bool operation_set_flag_no_track_reactions(std::vector<std::string> input_string) {
     FLAG_TRACK_REACTIONS = false;
-    FLAG_NO_TRACK_REACTIONS = true;
     return true;
 }
 bool operation_set_stable_time(std::vector<std::string> input_string) {
     if (input_string.size() != 1) return false;
-    STABLE_TIME_FRAMES = std::stoi(input_string[0]);
+    fmt::print(stderr, "Warning: --stable-time is obsolete and ignored. "
+                       "Events are reported without lifetime filtering.\n");
     return true;
 }
 bool operation_set_timestep(std::vector<std::string> input_string) {
@@ -261,17 +258,17 @@ bool operation_set_element_order(std::vector<std::string> input_string) {
 }
 
 ArgParser init_argparser() {
-    ArgParser parser("reax_tools", "ReaxTools: High performance reactive MD post-processer");
+    ArgParser parser("reax_tools", "ReaxTools: High performance reactive MD post-processor");
 
     parser.add_argument("--traj", "-f", "input trajectory file (.xyz/.lammpstrj)", "key input", false,
                         operation_set_file);
     parser.add_argument("--output", "-o", "output directory", "key input", false, operation_set_output_dir);
-    parser.add_argument("--rescale-vdw", "-r", "rescale vdw radii by factor (default=1.2)", "key input", false,
+    parser.add_argument("--rescale-vdw", "-r", "scale geometric cutoffs by factor (default=1.2)", "key input", false,
                         operation_set_rvdw_factor);
-    parser.add_argument("--types", "-t", "element types splitted in commas", "key input", false, operation_set_types);
+    parser.add_argument("--types", "-t", "comma-separated element types", "key input", false, operation_set_types);
     parser.add_argument("--type-radius", "-tr", "set atomic radius for element, e.g. -tr N:1.5", "key input", false,
                         operation_set_type_radii);
-    parser.add_argument("--type-valence", "-tv", "set atomic valence for element, e.g. -tv N:4", "key input", false,
+    parser.add_argument("--type-valence", "-tv", "set maximum number of neighbours for element, e.g. -tv N:4", "key input", false,
                         operation_set_type_valence);
     parser.add_argument("--threads", "-nt", "number of threads", "Performance", false, operation_set_num_threads);
     parser.add_argument("--dump", "", "dump lammps data file (.data) every N frames (0-based)", "Misc", false,
@@ -282,17 +279,17 @@ ArgParser init_argparser() {
                         true, operation_set_flag_mark_ring_atoms);
     parser.add_argument("--no-rings", "", "disable ring computation", "Misc", true, operation_set_flag_no_rings);
     parser.add_argument("--no-ring", "", "alias for --no-rings", "Misc", true, operation_set_flag_no_rings);
-    parser.add_argument("--no-reactions", "", "disable reaction analysis", "Network output options", true,
+    parser.add_argument("--no-reactions", "", "", "", true,
                         operation_set_flag_no_reactions);
     parser.add_argument("--element-order", "-order", "set element order of outputting formulas",
                         "Species output options", false, operation_set_element_order);
-    parser.add_argument("--no-track-reactions", "", "disable ChemTrayzer-like reaction tracking", "Reaction tracking",
+    parser.add_argument("--no-track-reactions", "", "omit reaction events, event pairs and transfer flow", "Reaction tracking",
                         true, operation_set_flag_no_track_reactions);
-    parser.add_argument("--stable-time", "", "minimum frames for molecule to be stable (default=3)", "Reaction tracking",
+    parser.add_argument("--stable-time", "", "", "",
                         false, operation_set_stable_time);
-    parser.add_argument("--timestep", "", "MD timestep in fs (default=0.25)", "Reaction tracking", false,
+    parser.add_argument("--timestep", "", "logged MD timestep in fs (default=0.25)", "Reaction tracking", false,
                         operation_set_timestep);
-    parser.add_argument("--sampling-freq", "", "frame sampling frequency (default=10)", "Reaction tracking", false,
+    parser.add_argument("--sampling-freq", "", "logged frame sampling frequency (default=10)", "Reaction tracking", false,
                         operation_set_sampling_freq);
 
     return parser;

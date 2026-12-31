@@ -8,6 +8,7 @@ import csv
 import math
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from collections import Counter, defaultdict
@@ -15,7 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CORE = ROOT / "bin" / "reax_tools_core"
-COMBUSTION = ROOT / "test" / "combustion.xyz"
+TRAJECTORY = ROOT / "test" / "energetic.xyz"
 SMALL = ROOT / "test" / "fixtures" / "small_molecules.xyz"
 VARYING = ROOT / "test" / "fixtures" / "varying_element_order.xyz"
 MASSES = {"H": 1.008, "C": 12.011, "N": 14.007, "O": 15.999}
@@ -114,7 +115,12 @@ def cell_for_shear(lattice, xy=4.0, xz=3.0, yz=2.0):
     return ((a[0], 0.0, 0.0), (xy, b[1], 0.0), (xz, yz, c[2]))
 
 
+def dump_types(frames):
+    return sorted({a["species"] for frame in frames for a in frame["atoms"]})
+
+
 def write_lammpstrj(path: Path, frames, cell, scaled=False):
+    types = dump_types(frames)
     lx = cell[0][0]
     ly = cell[1][1]
     lz = cell[2][2]
@@ -137,7 +143,7 @@ def write_lammpstrj(path: Path, frames, cell, scaled=False):
         out.append("ITEM: ATOMS id type xs ys zs\n" if scaled else "ITEM: ATOMS id type x y z\n")
         for atom in frame["atoms"]:
             species = atom["species"]
-            type_id = {"C": 1, "H": 2, "O": 3}[species]
+            type_id = types.index(species) + 1
             if scaled:
                 values = atom["frac"]
             else:
@@ -148,8 +154,8 @@ def write_lammpstrj(path: Path, frames, cell, scaled=False):
     path.write_text("".join(out))
 
 
-def frames_from_combustion(limit: int):
-    lines = COMBUSTION.read_text().splitlines(keepends=True)
+def sample_frames(limit: int):
+    lines = TRAJECTORY.read_text().splitlines(keepends=True)
     frames = []
     i = 0
     while len(frames) < limit:
@@ -258,10 +264,7 @@ def parse_formula(formula: str):
 class ReaxToolsTriclinicTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        parser = argparse.ArgumentParser(add_help=False)
-        parser.add_argument("--core", default=str(DEFAULT_CORE))
-        args, _ = parser.parse_known_args()
-        cls.core = Path(args.core)
+        cls.core = DEFAULT_CORE
         if not cls.core.exists():
             raise unittest.SkipTest(f"core binary not found: {cls.core}")
 
@@ -276,7 +279,7 @@ class ReaxToolsTriclinicTests(unittest.TestCase):
         out.mkdir(parents=True, exist_ok=True)
         command = [
             str(self.core), "-f", str(traj), "-o", str(out),
-            "--no-track-reactions", "--no-reactions",
+            "--no-track-reactions",
         ] + list(extra or [])
         completed = subprocess.run(command, cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if completed.returncode != 0:
@@ -291,7 +294,7 @@ class ReaxToolsTriclinicTests(unittest.TestCase):
             )
 
     def test_xz_permuted_lattice(self):
-        frames = frames_from_combustion(3)
+        frames = sample_frames(3)
         original = self.root / "original.xyz"
         permuted = self.root / "permuted.xyz"
         write_extxyz(original, frames)
@@ -318,12 +321,12 @@ class ReaxToolsTriclinicTests(unittest.TestCase):
         # produce the same orthorhombic box lengths, not fall back to a bbox.
         data = parse_data(out_permuted / "frame_1.data")
         lengths = [float(line.split()[1]) for line in data["box"]]
-        self.assertAlmostEqual(lengths[0], 49.019968, places=5)
-        self.assertAlmostEqual(lengths[1], 49.019816, places=5)
-        self.assertAlmostEqual(lengths[2], 49.044123, places=5)
+        self.assertAlmostEqual(lengths[0], frames[0]["lattice"][0], places=5)
+        self.assertAlmostEqual(lengths[1], frames[0]["lattice"][4], places=5)
+        self.assertAlmostEqual(lengths[2], frames[0]["lattice"][8], places=5)
 
     def test_triclinic_xyz_and_lammpstrj(self):
-        original_frames = frames_from_combustion(3)
+        original_frames = sample_frames(3)
         lattice = original_frames[0]["lattice"]
         cell = cell_for_shear(lattice)
         frames = []
@@ -373,8 +376,8 @@ class ReaxToolsTriclinicTests(unittest.TestCase):
         out_permuted = self.root / "out_permuted"
         self.run_core(xyz, out_xyz)
         self.run_core(xyz_2d, out_2d)
-        self.run_core(dump, out_dump, ["-t", "C,H,O"])
-        self.run_core(scaled_dump, out_scaled, ["-t", "C,H,O"])
+        self.run_core(dump, out_dump, ["-t", ",".join(dump_types(frames))])
+        self.run_core(scaled_dump, out_scaled, ["-t", ",".join(dump_types(frames))])
         self.run_core(permuted, out_permuted)
         self.compare_outputs(out_xyz, out_2d)
         self.compare_outputs(out_xyz, out_dump)
@@ -484,7 +487,7 @@ class ReaxToolsTriclinicTests(unittest.TestCase):
         self.assertEqual(first_atom[1:4], ["6.00000000", "5.00000000", "5.00000000"])
 
     def test_dumpxyz_fields_and_frames(self):
-        frames = frames_from_combustion(5)
+        frames = sample_frames(5)
         trajectory = self.root / "five_frames.xyz"
         write_extxyz(trajectory, frames)
         out = self.root / "out_dumpxyz"
@@ -503,7 +506,7 @@ class ReaxToolsTriclinicTests(unittest.TestCase):
 
         for parsed_index, source_index in enumerate([0, 2, 4]):
             parsed = parsed_frames[parsed_index]
-            self.assertEqual(len(parsed["atoms"]), 1500)
+            self.assertEqual(len(parsed["atoms"]), len(frames[source_index]["atoms"]))
             groups = defaultdict(list)
             for atom in parsed["atoms"]:
                 groups[int(atom["molecule"])].append(atom)
@@ -544,13 +547,20 @@ class ReaxToolsTriclinicTests(unittest.TestCase):
         self.assertEqual(pipeline.source.num_frames, 3)
         for index in range(pipeline.source.num_frames):
             data = pipeline.compute(index)
-            self.assertEqual(data.particles.count, 1500)
+            self.assertEqual(data.particles.count, len(parsed_frames[index]["atoms"]))
             mol_ids = {int(data.particles["Molecule Identifier"][i]) for i in range(data.particles.count)}
             self.assertEqual(len(mol_ids), len({int(a["molecule"]) for a in parsed_frames[index]["atoms"]}))
-            self.assertIn("molC", [prop.name for prop in data.particles.properties])
+            for symbol in {a["species"] for a in frames[0]["atoms"]}:
+                self.assertIn(f"mol{symbol}", [prop.name for prop in data.particles.properties])
             self.assertIn("molH", [prop.name for prop in data.particles.properties])
             self.assertIn("ringsize", [prop.name for prop in data.particles.properties])
 
 
 if __name__ == "__main__":
-    unittest.main()
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--core", type=Path, default=DEFAULT_CORE)
+    parser.add_argument("--trajectory", type=Path, default=TRAJECTORY)
+    args, remaining = parser.parse_known_args()
+    DEFAULT_CORE = args.core.resolve()
+    TRAJECTORY = args.trajectory.resolve()
+    unittest.main(argv=[sys.argv[0], *remaining])

@@ -50,3 +50,11 @@ class RunBundle:
     log: dict[str, dict[str, str]]
     molecules: dict[str, MoleculeRecord]
     labels: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def tracks_reactions(self) -> bool:
+        return self.log.get("parameters", {}).get("reaction_events") != "disabled"
+
+    @property
+    def counts_rings(self) -> bool:
+        return self.log.get("parameters", {}).get("rings") != "disabled"

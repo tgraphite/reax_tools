@@ -18,6 +18,7 @@ class Universe {
     Counter<int>* atom_bonded_num_counter = new Counter<int>();
 
     int frames_processed = 0;
+    int incomplete_frames = 0;
     std::size_t atoms_first_frame = 0;
     std::size_t atoms_last_frame = 0;
 
